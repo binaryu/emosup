@@ -971,7 +971,7 @@ func (s *TaskService) SetUploadContext(_ context.Context, taskID string, result 
 	return task, nil
 }
 
-func (s *TaskService) SetMultipartPresigns(_ context.Context, taskID string, presigns []model.UploadMultipartPart) (model.Task, error) {
+func (s *TaskService) SetMultipartPresigns(_ context.Context, taskID string, chunkSize int64, presigns []model.UploadMultipartPart) (model.Task, error) {
 	now := time.Now()
 	task, err := s.store.UpdateTask(taskID, func(task *model.Task) error {
 		if task.Status != model.TaskStatusUploading {
@@ -980,6 +980,9 @@ func (s *TaskService) SetMultipartPresigns(_ context.Context, taskID string, pre
 		if task.Upload.UploadType == "" {
 			task.Upload.UploadType = "multipart"
 		}
+		// Once URLs are issued, these byte boundaries belong to the upload session.
+		task.Upload.MultipartSizeMin = chunkSize
+		task.Upload.MultipartSizeMax = chunkSize
 		task.Upload.MultipartPresigns = presigns
 		task.Upload.Status = "uploading"
 		task.UpdatedAt = now

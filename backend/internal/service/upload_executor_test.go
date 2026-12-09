@@ -241,7 +241,7 @@ func TestUploadExecutorMultipartUpload(t *testing.T) {
 			FileID:           "file-multipart",
 			UploadType:       "multipart",
 			MultipartSizeMin: 1024 * 1024,
-			MultipartSizeMax: 1024 * 1024,
+			MultipartSizeMax: 2 * 1024 * 1024,
 		},
 		presigns: presigns,
 	}
@@ -273,6 +273,9 @@ func TestUploadExecutorMultipartUpload(t *testing.T) {
 	}
 	if len(task.Upload.MultipartPresigns) != 3 {
 		t.Fatalf("expected persisted multipart presigns, got %d", len(task.Upload.MultipartPresigns))
+	}
+	if size, _, err := resolveMultipartChunkSize(task, 2<<20, fileSize); err != nil || size != 1<<20 {
+		t.Fatalf("resume chunk size %d, err %v", size, err)
 	}
 	if len(task.Upload.MultipartParts) != 3 {
 		t.Fatalf("expected persisted multipart parts, got %d", len(task.Upload.MultipartParts))

@@ -307,7 +307,11 @@ func (e *DownloadExecutor) downloadWithResume(ctx context.Context, task model.Ta
 		if retry > 0 {
 			log.Printf("[download] retry %d/%d: task=%s", retry+1, maxRetries, task.ID)
 			e.taskLog(ctx, task.ID, "warn", fmt.Sprintf("download retry %d/%d after error: %v", retry+1, maxRetries, lastErr))
-			time.Sleep(time.Duration(retry*retry) * time.Second) // 1s, 4s backoff
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(retry*retry) * time.Second):
+			}
 		}
 
 		err := e.downloadOnce(ctx, task, access, cfg, downloadURL, localPath)
@@ -387,17 +391,6 @@ func (e *DownloadExecutor) downloadSingle(ctx context.Context, task model.Task, 
 	var offset int64
 	if info, err := os.Stat(localPath); err == nil && info.Size() > 0 {
 		offset = info.Size()
-		if task.Source.FileSize > 0 && offset >= task.Source.FileSize {
-			log.Printf("[download] existing file already complete: task=%s size=%s", task.ID, formatBytes(offset))
-			e.taskLog(ctx, task.ID, "info", "local file already complete, skip download")
-			_, completeErr := e.taskService.MarkDownloadCompleted(ctx, task.ID, client.DownloadStatus{
-				Status:          "complete",
-				TotalLength:     offset,
-				CompletedLength: offset,
-				Files:           []client.DownloadFile{{Path: localPath}},
-			})
-			return completeErr
-		}
 		log.Printf("[download] resume: task=%s offset=%d", task.ID, offset)
 		e.taskLog(ctx, task.ID, "info", fmt.Sprintf("resume download from %s", formatBytes(offset)))
 	}
@@ -420,9 +413,35 @@ func (e *DownloadExecutor) downloadSingle(ctx context.Context, task model.Task, 
 	if err != nil {
 		return fmt.Errorf("request failed: %w", err)
 	}
+	// If the source shrank, the saved offset will never be satisfiable.
+	// Keep the old file intact until the upstream accepts a full GET.
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && offset > 0 {
+		raw := resp.Header.Get("Content-Range")
+		size, parseErr := strconv.ParseInt(strings.TrimPrefix(raw, "bytes */"), 10, 64)
+		if parseErr == nil && raw == fmt.Sprintf("bytes */%d", size) && size >= 0 && size < offset {
+			resp.Body.Close()
+			req = req.Clone(ctx)
+			req.Header.Del("Range")
+			resp, err = downloadHTTPClient.Do(req)
+			if err != nil {
+				return fmt.Errorf("restart download: %w", err)
+			}
+			if resp.StatusCode != http.StatusOK {
+				resp.Body.Close()
+				return fmt.Errorf("restart download: expected full response, got HTTP %d", resp.StatusCode)
+			}
+			offset = 0
+		}
+	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		if offset > 0 && resp.Header.Get("Content-Range") == fmt.Sprintf("bytes */%d", offset) {
+			_, err := e.taskService.MarkDownloadCompleted(ctx, task.ID, client.DownloadStatus{
+				Status: "complete", TotalLength: offset, CompletedLength: offset, Files: []client.DownloadFile{{Path: localPath}},
+			})
+			return err
+		}
 		message := fmt.Sprintf("upstream returned 416 range not satisfiable; offset=%d expected=%d body=%q", offset, task.Source.FileSize, responseSnippet(resp.Body, 512))
 		return errors.New(message)
 	}

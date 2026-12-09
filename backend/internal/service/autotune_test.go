@@ -116,7 +116,7 @@ func TestTunerPlateauTriggersCooldown(t *testing.T) {
 		now = feedAndTick(tuner, now, 100*1024*1024, 0)
 	}
 	tuner.mu.Lock()
-	inCooldown := now.Before(tuner.cooldown)
+	inCooldown := now.Before(tuner.dlFeedback.cooldown)
 	tuner.mu.Unlock()
 	if !inCooldown {
 		t.Fatal("expected cooldown after repeated plateaus")

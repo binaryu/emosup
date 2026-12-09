@@ -50,6 +50,11 @@ func (m *ThroughputMeter) Sample(now time.Time) float64 {
 	if dt <= 0 {
 		return m.ema
 	}
+	if bytes == 0 {
+		// No traffic is not congestion; don't feed a fictitious drop to AIMD.
+		m.ema = 0
+		return 0
+	}
 	instant := float64(bytes) / dt
 	if m.ema == 0 {
 		m.ema = instant

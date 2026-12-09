@@ -42,25 +42,29 @@ const (
 )
 
 type TuneSnapshot struct {
-	Enabled            bool `json:"enabled"`
-	DownloadConcurrency int `json:"download_concurrency"`
-	DownloadThreads    int  `json:"download_threads"`
-	UploadConcurrency  int  `json:"upload_concurrency"`
-	UploadParts        int  `json:"upload_parts"`
-	UploadChunkMB      int  `json:"upload_chunk_mb"`
+	Enabled             bool `json:"enabled"`
+	DownloadConcurrency int  `json:"download_concurrency"`
+	DownloadThreads     int  `json:"download_threads"`
+	UploadConcurrency   int  `json:"upload_concurrency"`
+	UploadParts         int  `json:"upload_parts"`
+	UploadChunkMB       int  `json:"upload_chunk_mb"`
 }
 
 type Tuner struct {
-	mu       sync.Mutex
-	store    *store.FileStore
-	dlMeter  *utils.ThroughputMeter
-	ulMeter  *utils.ThroughputMeter
-	dlUnits  int
-	ulUnits  int
-	lastDl   float64
-	lastUl   float64
-	lastDlAt time.Time
-	lastUlAt time.Time
+	mu                     sync.Mutex
+	store                  *store.FileStore
+	dlMeter                *utils.ThroughputMeter
+	ulMeter                *utils.ThroughputMeter
+	dlUnits                int
+	ulUnits                int
+	lastDl                 float64
+	lastUl                 float64
+	lastDlAt               time.Time
+	lastUlAt               time.Time
+	dlFeedback, ulFeedback tuneFeedback
+}
+
+type tuneFeedback struct {
 	plateau  int
 	cooldown time.Time
 }
@@ -145,14 +149,14 @@ func (t *Tuner) tick(now time.Time) {
 	dl := t.dlMeter.Sample(now)
 	ul := t.ulMeter.Sample(now)
 
-	t.adjustUnits(&t.dlUnits, &t.lastDl, &t.lastDlAt, dl, now, maxDLUnits)
-	t.adjustUnits(&t.ulUnits, &t.lastUl, &t.lastUlAt, ul, now, maxULUnits)
+	t.dlFeedback.adjustUnits(&t.dlUnits, &t.lastDl, &t.lastDlAt, dl, now, maxDLUnits)
+	t.ulFeedback.adjustUnits(&t.ulUnits, &t.lastUl, &t.lastUlAt, ul, now, maxULUnits)
 }
 
 // adjustUnits applies one AIMD step for a direction. Both the previous and the
 // current window must have seen traffic (prev>0, rate>0); a zero window means
 // the transfers ended or stalled, which we must not punish.
-func (t *Tuner) adjustUnits(units *int, last *float64, lastAt *time.Time, rate float64, now time.Time, cap int) {
+func (t *tuneFeedback) adjustUnits(units *int, last *float64, lastAt *time.Time, rate float64, now time.Time, cap int) {
 	idle := lastAt.IsZero() || now.Sub(*lastAt) > idleResetAfter
 	prev := *last
 	if rate > 0 {

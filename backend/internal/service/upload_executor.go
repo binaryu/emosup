@@ -247,8 +247,10 @@ func (e *UploadExecutor) uploadMultipart(ctx context.Context, task model.Task, a
 	presigns := task.Upload.MultipartPresigns
 	allowTokenRefresh := resuming
 
-	if len(presigns) > 0 && len(presigns) != numChunks {
-		log.Printf("multipart presign count stale: task=%s stored=%d expected=%d, refreshing upload context", task.ID, len(presigns), numChunks)
+	legacyGeometry := (len(presigns) > 0 || len(task.Upload.MultipartParts) > 0) &&
+		(task.Upload.MultipartSizeMin <= 0 || task.Upload.MultipartSizeMin != task.Upload.MultipartSizeMax)
+	if legacyGeometry || (len(presigns) > 0 && len(presigns) != numChunks) {
+		log.Printf("multipart geometry uncertain or stale: task=%s stored=%d expected=%d, refreshing upload context", task.ID, len(presigns), numChunks)
 		updated, refreshedChunkSize, refreshedChunkCount, refreshErr := e.refreshMultipartUploadContext(ctx, task, access, configuredChunkSize, fileSize, localPath)
 		if refreshErr != nil {
 			return refreshErr
@@ -261,7 +263,7 @@ func (e *UploadExecutor) uploadMultipart(ctx context.Context, task model.Task, a
 	}
 
 	if len(presigns) == 0 {
-		refreshed, _, requestErr := e.requestMultipartPresigns(ctx, task, access, numChunks)
+		refreshed, _, requestErr := e.requestMultipartPresigns(ctx, task, access, chunkSize, numChunks)
 		if requestErr != nil {
 			if !allowTokenRefresh {
 				return requestErr
@@ -534,7 +536,7 @@ func resolveMultipartChunkSize(task model.Task, configuredChunkSize, fileSize in
 	return chunkSize, numChunks, nil
 }
 
-func (e *UploadExecutor) requestMultipartPresigns(ctx context.Context, task model.Task, access client.EmosAccess, numChunks int) (model.Task, []model.UploadMultipartPart, error) {
+func (e *UploadExecutor) requestMultipartPresigns(ctx context.Context, task model.Task, access client.EmosAccess, chunkSize int64, numChunks int) (model.Task, []model.UploadMultipartPart, error) {
 	clientPresigns, err := e.emosClient.RequestMultipartPresigns(ctx, access, task.Upload.FileID, numChunks)
 	if err != nil {
 		return model.Task{}, nil, err
@@ -547,7 +549,7 @@ func (e *UploadExecutor) requestMultipartPresigns(ctx context.Context, task mode
 			ETag:      part.ETag,
 		})
 	}
-	updated, err := e.taskService.SetMultipartPresigns(ctx, task.ID, presigns)
+	updated, err := e.taskService.SetMultipartPresigns(ctx, task.ID, chunkSize, presigns)
 	if err != nil {
 		return model.Task{}, nil, err
 	}
@@ -578,7 +580,7 @@ func (e *UploadExecutor) refreshMultipartUploadContext(ctx context.Context, task
 	if err != nil {
 		return model.Task{}, 0, 0, err
 	}
-	requested, _, requestErr := e.requestMultipartPresigns(ctx, updated, access, numChunks)
+	requested, _, requestErr := e.requestMultipartPresigns(ctx, updated, access, chunkSize, numChunks)
 	if requestErr != nil {
 		return model.Task{}, 0, 0, fmt.Errorf("multipart presign request after token refresh failed: %w", requestErr)
 	}

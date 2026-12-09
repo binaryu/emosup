@@ -37,7 +37,9 @@ func (t *SpeedTracker) Sample(bytes int64, now time.Time) int64 {
 	}
 
 	dt := now.Sub(t.lastTime)
-	if dt <= 0 {
+	// Coalesce adjacent read/segment completion callbacks. Sampling them
+	// separately turns buffered bytes into fictitious instantaneous bursts.
+	if dt < 250*time.Millisecond {
 		return t.lastSpeed
 	}
 

@@ -131,16 +131,19 @@ func (c *HTTPQBittorrentClient) AddTorrents(ctx context.Context, access QBittorr
 		return err
 	}
 
+	cleaned := make([]string, 0, len(urls))
+	for _, raw := range urls {
+		if raw = strings.TrimSpace(raw); raw != "" {
+			cleaned = append(cleaned, raw)
+		}
+	}
+	if len(cleaned) == 0 {
+		return errors.New("qbittorrent torrent URLs are required")
+	}
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
-	for _, raw := range urls {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			continue
-		}
-		if err := writer.WriteField("urls", raw); err != nil {
-			return err
-		}
+	if err := writer.WriteField("urls", strings.Join(cleaned, "\n")); err != nil {
+		return err
 	}
 	if strings.TrimSpace(savePath) != "" {
 		if err := writer.WriteField("savepath", savePath); err != nil {
@@ -163,13 +166,16 @@ func (c *HTTPQBittorrentClient) AddTorrents(ctx context.Context, access QBittorr
 	}
 	defer resp.Body.Close()
 
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	if err != nil {
+		return fmt.Errorf("qbittorrent add response: %w", err)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("qbittorrent add torrent failed: http %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
 	}
 	// API returns "Ok." on success, or "Fails." when the URL is invalid.
-	if strings.Contains(strings.ToLower(string(bodyBytes)), "fails") {
-		return fmt.Errorf("qbittorrent rejected torrent url(s): %s", strings.TrimSpace(string(bodyBytes)))
+	if !strings.EqualFold(strings.TrimSpace(string(bodyBytes)), "Ok.") {
+		return errors.New("qbittorrent did not confirm torrent submission")
 	}
 	return nil
 }

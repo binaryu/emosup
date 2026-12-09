@@ -21,6 +21,11 @@ import (
 func TestDownloadExecutorExecuteQueuedTask(t *testing.T) {
 	t.Parallel()
 
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "f.bin", time.Time{}, bytes.NewReader(make([]byte, 1024)))
+	}))
+	defer server.Close()
+
 	fileStore := newTaskTestStore(t)
 	taskService := NewTaskService(fileStore)
 	executor := NewDownloadExecutor(taskService, nil, nil, nil)
@@ -35,8 +40,7 @@ func TestDownloadExecutorExecuteQueuedTask(t *testing.T) {
 	}
 	taskID := result.Created[0].TaskID
 
-	// Prepare once to get the deterministic local path, write a complete file, then
-	// leave status as downloading so Execute/direct path can finish from local file.
+	// An existing file must be checked against the upstream, not the scan size.
 	prepared, err := taskService.PrepareTaskDownload(context.Background(), taskID)
 	if err != nil {
 		t.Fatalf("prepare download: %v", err)
@@ -54,6 +58,7 @@ func TestDownloadExecutorExecuteQueuedTask(t *testing.T) {
 	// Reset to queued so Execute enters downloadDirect from the start.
 	if _, err := fileStore.UpdateTask(taskID, func(tk *model.Task) error {
 		tk.Status = model.TaskStatusQueued
+		tk.Source.RawURL = server.URL
 		return nil
 	}); err != nil {
 		t.Fatalf("reset to queued: %v", err)
