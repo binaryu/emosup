@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -23,13 +25,15 @@ import (
 
 type App struct {
 	server    *http.Server
+	store     *store.FileStore
+	tuner     *service.Tuner
 	scheduler *scheduler.Manager
 	addr      string
 	frontend  string
 	dataRoot  string
 }
 
-func New() (*App, error) {
+func New() (_ *App, err error) {
 	// Production default: quiet Gin logs unless user overrides GIN_MODE.
 	if strings.TrimSpace(os.Getenv("GIN_MODE")) == "" {
 		gin.SetMode(gin.ReleaseMode)
@@ -40,6 +44,12 @@ func New() (*App, error) {
 	if err := fileStore.Init(); err != nil {
 		return nil, err
 	}
+
+	defer func() {
+		if err != nil {
+			_ = fileStore.Close()
+		}
+	}()
 
 	configService := service.NewConfigService(fileStore)
 	authService := service.NewAuthService(fileStore)
@@ -58,7 +68,6 @@ func New() (*App, error) {
 	taskService := service.NewTaskService(fileStore, openListClient)
 	eventBus := eventbus.New()
 	tuner := service.NewTuner(fileStore)
-	tuner.Start()
 	downloadExecutor := service.NewDownloadExecutor(taskService, openListClient, eventBus, tuner)
 	uploadExecutor := service.NewUploadExecutor(taskService, emosClient, eventBus, tuner)
 	tmdbClient := client.NewTMDBClient()
@@ -127,6 +136,8 @@ func New() (*App, error) {
 
 	return &App{
 		server:    server,
+		store:     fileStore,
+		tuner:     tuner,
 		scheduler: manager,
 		addr:      addr,
 		frontend:  frontendDist,
@@ -134,15 +145,39 @@ func New() (*App, error) {
 	}, nil
 }
 
-func (a *App) Run() error {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+// Run owns the listener, background workers and store for one server lifetime.
+func (a *App) Run(parent context.Context) error {
+	defer a.store.Close()
+	ln, err := net.Listen("tcp", a.addr)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(parent)
+	a.server.BaseContext = func(net.Listener) context.Context { return ctx }
+	var workers sync.WaitGroup
+	workers.Add(2)
+	go func() { defer workers.Done(); a.scheduler.Start(ctx) }()
+	go func() { defer workers.Done(); a.tuner.Run(ctx) }()
 
-	go a.scheduler.Start(ctx)
-
-	log.Printf("listening on http://%s  data=%s  frontend=%s", a.addr, a.dataRoot, a.frontendOrNone())
-	err := a.server.ListenAndServe()
+	served := make(chan error, 1)
+	go func() { served <- a.server.Serve(ln) }()
+	log.Printf("listening on http://%s  data=%s  frontend=%s", ln.Addr(), a.dataRoot, a.frontendOrNone())
+	select {
+	case <-parent.Done():
+	case err = <-served:
+	}
 	cancel()
+	drain, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+	if shutdownErr := a.server.Shutdown(drain); shutdownErr != nil {
+		_ = a.server.Close()
+		workers.Wait()
+		return shutdownErr
+	}
+	workers.Wait()
+	if err == nil {
+		err = <-served
+	}
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

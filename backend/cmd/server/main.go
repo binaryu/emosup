@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"log"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"emosup/backend/internal/app"
 	"emosup/backend/internal/version"
@@ -23,7 +26,9 @@ func main() {
 	}
 
 	log.Printf("emosup %s starting", version.Version)
-	if err := application.Run(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := application.Run(ctx); err != nil {
 		log.Fatalf("run server failed: %v", err)
 	}
 }

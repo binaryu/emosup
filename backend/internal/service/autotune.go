@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"math"
 	"sync"
 	"time"
@@ -62,7 +63,6 @@ type Tuner struct {
 	lastUlAt time.Time
 	plateau  int
 	cooldown time.Time
-	stop     chan struct{}
 }
 
 func NewTuner(store *store.FileStore) *Tuner {
@@ -75,35 +75,16 @@ func NewTuner(store *store.FileStore) *Tuner {
 	}
 }
 
-func (t *Tuner) Start() {
-	t.mu.Lock()
-	if t.stop != nil {
-		t.mu.Unlock()
-		return
-	}
-	t.stop = make(chan struct{})
-	t.mu.Unlock()
-
-	go func() {
-		ticker := time.NewTicker(tuneInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-t.stop:
-				return
-			case now := <-ticker.C:
-				t.tick(now)
-			}
+func (t *Tuner) Run(ctx context.Context) {
+	ticker := time.NewTicker(tuneInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			t.tick(now)
 		}
-	}()
-}
-
-func (t *Tuner) Stop() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.stop != nil {
-		close(t.stop)
-		t.stop = nil
 	}
 }
 

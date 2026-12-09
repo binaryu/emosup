@@ -29,6 +29,7 @@ type Manager struct {
 	eventBus         *eventbus.Bus
 	tuner            *service.Tuner
 
+	workers      sync.WaitGroup
 	mu           sync.RWMutex
 	running      bool
 	activeTasks  map[string]string // taskID -> stage
@@ -143,6 +144,7 @@ func max(a, b int) int {
 func (m *Manager) Start(ctx context.Context) {
 	m.setRunning(true)
 	defer m.setRunning(false)
+	defer m.workers.Wait()
 
 	log.Printf("scheduler started with poll interval %s", m.pollInterval)
 	summary, err := m.recover(ctx)
@@ -388,7 +390,9 @@ func (m *Manager) startTask(ctx context.Context, task model.Task) {
 	stage := stageFromStatus(task.Status)
 	m.setActiveTask(task.ID, stage)
 
+	m.workers.Add(1)
 	go func() {
+		defer m.workers.Done()
 		defer m.clearActiveTask(task.ID)
 		defer func() {
 			if recovered := recover(); recovered != nil {
