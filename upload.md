@@ -17,7 +17,7 @@ POST /api/upload/getUploadToken
     "file_name": "demo.mp4",
     // 文件大小 字节
     "file_size": 250817,
-    // 储存位置 global 国际 internal 国内 default 默认
+    // 储存位置 global 国际、internal 国内、default 默认、google_drive Google Drive、zn_r2_upload 存档服
     "file_storage": "default"
 }
 响应内容
@@ -45,6 +45,12 @@ fetch(upload_url, {
     },
     body: file,
 })
+
+Google Drive（`file_storage: "google_drive"`）
+- Emos 返回 `{"type":"google_drive","file_id":"…","data":{"upload_url":"…"}}`。此 URL 是已签发的会话，不向它发送 Emos 的 Authorization。
+- 先空 PUT：`Content-Length: 0`，`Content-Range: bytes */总大小`。308 的 `Range: bytes=0-N` 表示下一字节为 N+1；缺少 Range 表示尚未收到任何字节。
+- 向同一 URL 顺序 PUT，带 `Content-Type: application/octet-stream` 和 `Content-Range: bytes 起点-终点/总大小`。除最后一片外，片长为 256 KiB 的整数倍。断线后先查询，不按本地已发送字节跳过数据。
+- 308 不是上传完成。仅在最终 PUT 或状态查询返回 200/201 后，使用 Emos 的 file_id 调用下方保存接口。
 
 获取视频目录树：
 GET /api/video/tree?type&title&tmdb_id=[tmdb_id]

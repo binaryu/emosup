@@ -124,6 +124,7 @@
                   <el-option label="国际" value="global" />
                   <el-option label="国内" value="internal" />
                   <el-option label="Zn存档服R2" value="zn_r2_upload" />
+                  <el-option label="Google Drive" value="google_drive" />
                 </el-select>
               </el-form-item>
             </el-col>

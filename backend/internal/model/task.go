@@ -74,6 +74,7 @@ type TaskUpload struct {
 	FileID            string                `json:"file_id"`
 	UploadURL         string                `json:"upload_url"`
 	UploadType        string                `json:"upload_type"`
+	SourceModTimeNS   int64                 `json:"-"` // local file version when this upload session was issued
 	MultipartSizeMin  int64                 `json:"multipart_size_min"`
 	MultipartSizeMax  int64                 `json:"multipart_size_max"`
 	MultipartPresigns []UploadMultipartPart `json:"multipart_presigns,omitempty"`

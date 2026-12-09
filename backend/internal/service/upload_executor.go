@@ -165,6 +165,12 @@ func (e *UploadExecutor) uploadFile(ctx context.Context, task model.Task, access
 		return model.Task{}, err
 	}
 	resuming := hasResumableUploadContext(task)
+	if resuming && task.Upload.UploadType == "google_drive" &&
+		(task.Upload.SourceModTimeNS == 0 || task.Upload.SourceModTimeNS != info.ModTime().UnixNano()) {
+		// A Drive offset authenticates the remote prefix, not the local file.
+		// A changed or unversioned source needs a new file_id and session.
+		resuming = false
+	}
 	if !resuming {
 		tokenResult, tokenErr := e.emosClient.GetUploadToken(ctx, access, client.EmosUploadTokenRequest{
 			ResourceType: "video",
@@ -181,7 +187,7 @@ func (e *UploadExecutor) uploadFile(ctx context.Context, task model.Task, access
 			return model.Task{}, firstNonNil(markErr, tokenErr)
 		}
 
-		task, err = e.taskService.SetUploadContext(ctx, task.ID, tokenResult)
+		task, err = e.taskService.SetUploadContext(ctx, task.ID, tokenResult, info.ModTime().UnixNano())
 		if err != nil {
 			return model.Task{}, err
 		}
@@ -189,26 +195,33 @@ func (e *UploadExecutor) uploadFile(ctx context.Context, task model.Task, access
 
 	uploadType := strings.ToLower(strings.TrimSpace(task.Upload.UploadType))
 	switch uploadType {
-	case "", "onedrive", "r2":
+	case "", "onedrive", "r2", "google_drive":
 		if uploadType == "" {
 			uploadType = "onedrive"
 		}
 		// Resume from existing progress if we have upload context and bytes already sent
-		effectiveUploadURL := task.Upload.UploadURL
+		failureCode := "upload_put_failed"
 		offset := task.Upload.UploadedBytes
 		if uploadType == "r2" {
 			offset = 0
 		}
-		if offset > 0 && offset < info.Size() {
+		if uploadType != "google_drive" && offset > 0 && offset < info.Size() {
 			log.Printf("upload resuming: task=%s from byte %d/%d", task.ID, offset, info.Size())
 		}
 
-		err = e.uploadSequential(ctx, task, uploadType, effectiveUploadURL, localPath, chunkSize, info.Size(), offset)
+		err = e.uploadSequential(ctx, task, uploadType, task.Upload.UploadURL, localPath, chunkSize, info.Size(), offset)
+		if err == nil && uploadType == "google_drive" {
+			after, statErr := os.Stat(localPath)
+			if statErr != nil || !os.SameFile(info, after) || info.Size() != after.Size() || !info.ModTime().Equal(after.ModTime()) {
+				failureCode = "local_file_changed"
+				err = errors.New("local file changed during Google Drive upload; rescan before saving")
+			}
+		}
 		if err != nil {
 			if errors.Is(err, errTaskCanceled) || e.isCanceledUpload(ctx, task.ID) || e.isStaleUploadAttempt(ctx, task.ID, task.RetryCount) {
 				return task, errTaskCanceled
 			}
-			_, markErr := e.taskService.MarkUploadFailedWithDetails(ctx, task.ID, "upload", uploadFailureCode(err, "upload_put_failed"), "upload put failed: "+err.Error())
+			_, markErr := e.taskService.MarkUploadFailedWithDetails(ctx, task.ID, "upload", uploadFailureCode(err, failureCode), "upload put failed: "+err.Error())
 			return model.Task{}, firstNonNil(markErr, err)
 		}
 	case "multipart":
@@ -248,7 +261,10 @@ func (e *UploadExecutor) uploadSequential(ctx context.Context, task model.Task, 
 		if ack.TotalBytes != fileSize {
 			return fmt.Errorf("upload acknowledgement total %d differs from file size %d", ack.TotalBytes, fileSize)
 		}
-		// Both protocols use the same clocked estimator, not a chunk-local speed.
+		if ack.Restored {
+			return progress.restore(ack.UploadedBytes)
+		}
+		// All protocols use the same clocked estimator, not a chunk-local speed.
 		return progress.acknowledge(ack.UploadedBytes, nil)
 	}, progress.recordSent)
 	return progress.stop(err)
@@ -518,7 +534,7 @@ func (e *UploadExecutor) refreshMultipartUploadContext(ctx context.Context, task
 		return model.Task{}, 0, 0, fmt.Errorf("upload token refresh failed: %w", tokenErr)
 	}
 
-	updated, err := e.taskService.SetUploadContext(ctx, task.ID, tokenResult)
+	updated, err := e.taskService.SetUploadContext(ctx, task.ID, tokenResult, 0)
 	if err != nil {
 		return model.Task{}, 0, 0, err
 	}

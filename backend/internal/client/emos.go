@@ -88,6 +88,8 @@ type EmosSaveVideoResult struct {
 }
 
 type EmosUploadProgress struct {
+	// Restored marks the initial server checkpoint, not bytes sent in this attempt.
+	Restored      bool
 	UploadedBytes int64
 	TotalBytes    int64
 	Speed         int64
@@ -356,6 +358,9 @@ func (c *HTTPEmosClient) GetUploadToken(ctx context.Context, access EmosAccess, 
 	}
 
 	uploadType := strings.ToLower(strings.TrimSpace(raw.Type))
+	if req.FileStorage == "google_drive" && uploadType != "google_drive" {
+		return EmosUploadTokenResult{}, errors.New("Emos did not issue a Google Drive upload session")
+	}
 	if uploadType == "" {
 		uploadType = "onedrive"
 	}
@@ -397,7 +402,7 @@ func (c *HTTPEmosClient) UploadFile(ctx context.Context, uploadType, uploadURL, 
 	if uploadType == "" {
 		uploadType = "onedrive"
 	}
-	if uploadType != "onedrive" && uploadType != "r2" {
+	if uploadType != "onedrive" && uploadType != "r2" && uploadType != "google_drive" {
 		return fmt.Errorf("unsupported upload type %q", uploadType)
 	}
 	if strings.TrimSpace(uploadURL) == "" {
@@ -425,6 +430,10 @@ func (c *HTTPEmosClient) UploadFile(ctx context.Context, uploadType, uploadURL, 
 	}
 
 	totalBytes := info.Size()
+	if uploadType == "google_drive" {
+		// Only the storage session knows which bytes survived an interrupted PUT.
+		return c.uploadGoogleDrive(ctx, uploadURL, file, totalBytes, chunkSize, onProgress, recordSent)
+	}
 	if offset < 0 || offset > totalBytes {
 		return fmt.Errorf("upload offset %d is outside file size %d", offset, totalBytes)
 	}
@@ -458,7 +467,6 @@ func (c *HTTPEmosClient) UploadFile(ctx context.Context, uploadType, uploadURL, 
 			file,
 			startByte,
 			partSize,
-			"application/octet-stream",
 			contentRange,
 			recordSent,
 			func(statusCode int) bool {
@@ -519,7 +527,6 @@ func (c *HTTPEmosClient) UploadMultipartPartWithProgress(ctx context.Context, pa
 		file,
 		startByte,
 		partSize,
-		"application/octet-stream",
 		"",
 		progress,
 		func(statusCode int) bool {
@@ -545,139 +552,121 @@ func (p *progressSectionReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
+type uploadReply struct {
+	status int
+	header http.Header
+	sent   int64
+	detail string
+}
+
+func uploadStatusError(operation string, status int) error {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusGone:
+		return fmt.Errorf("%s: HTTP %d: %w", operation, status, ErrUploadSessionExpired)
+	}
+	return fmt.Errorf("%s: HTTP %d", operation, status)
+}
+
+// putFileSection makes one PUT. The caller decides whether to replay the
+// section (R2/OneDrive) or query the session's committed offset (Drive).
+// A zero-length section is a status probe with an empty, not chunked, body.
+func (c *HTTPEmosClient) putFileSection(ctx context.Context, operation, uploadURL string, file *os.File, start, size int64, contentRange string, progress func(int64)) (uploadReply, error) {
+	attemptCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	var lastRead, bytesRead atomic.Int64
+	lastRead.Store(time.Now().UnixNano())
+	var body io.Reader
+	if size > 0 {
+		body = &progressSectionReader{r: io.NewSectionReader(file, start, size), fn: func(n int64) {
+			bytesRead.Add(n)
+			lastRead.Store(time.Now().UnixNano())
+			if progress != nil {
+				progress(n)
+			}
+		}}
+	}
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodPut, uploadURL, body)
+	if err != nil {
+		return uploadReply{}, TransferError(err)
+	}
+	req.ContentLength = size
+	if size > 0 {
+		req.Header.Set("Content-Type", "application/octet-stream")
+	}
+	if contentRange != "" {
+		req.Header.Set("Content-Range", contentRange)
+	}
+
+	stall := uploadStallTimeout
+	go func() {
+		ticker := time.NewTicker(min(5*time.Second, max(100*time.Millisecond, stall/2)))
+		defer ticker.Stop()
+		for {
+			select {
+			case <-attemptCtx.Done():
+				return
+			case <-ticker.C:
+				if time.Since(time.Unix(0, lastRead.Load())) > stall {
+					cancel(fmt.Errorf("%s stalled: no network progress for %s", operation, stall))
+					return
+				}
+			}
+		}
+	}()
+
+	resp, err := c.uploadClient.Do(req)
+	if err != nil {
+		if cause := context.Cause(attemptCtx); cause != nil {
+			return uploadReply{}, cause
+		}
+		return uploadReply{}, TransferError(err)
+	}
+	defer resp.Body.Close()
+	reply := uploadReply{status: resp.StatusCode, header: resp.Header, sent: bytesRead.Load()}
+	if resp.StatusCode >= http.StatusBadRequest {
+		detail, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		reply.detail = strings.TrimSpace(string(detail))
+	}
+	return reply, nil
+}
+
 func (c *HTTPEmosClient) putFileSectionWithRetry(
 	ctx context.Context,
 	operation, uploadURL string,
 	file *os.File,
 	startByte, partSize int64,
-	contentType, contentRange string,
+	contentRange string,
 	progress func(int64),
 	isSuccess func(int) bool,
 ) (string, error) {
-	var lastErr error
-	for attempt := 1; attempt <= uploadRetryMaxAttempts; attempt++ {
+	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-
-		// Each attempt gets its own context so a detected stall only aborts
-		// this attempt and the retry loop can try again.
-		attemptCtx, attemptCancel := context.WithCancel(ctx)
-
-		var lastProgressAt, bytesRead atomic.Int64
-		lastProgressAt.Store(time.Now().UnixNano())
-		var stalled atomic.Bool
-		stopMonitor := make(chan struct{})
-		monitorInterval := uploadStallTimeout / 2
-		if monitorInterval < 100*time.Millisecond {
-			monitorInterval = 100 * time.Millisecond
-		}
-		if monitorInterval > 5*time.Second {
-			monitorInterval = 5 * time.Second
-		}
-		go func() {
-			ticker := time.NewTicker(monitorInterval)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stopMonitor:
-					return
-				case <-attemptCtx.Done():
-					return
-				case <-ticker.C:
-					if time.Since(time.Unix(0, lastProgressAt.Load())) > uploadStallTimeout {
-						stalled.Store(true)
-						attemptCancel()
-						return
-					}
+		reply, err := c.putFileSection(ctx, operation, uploadURL, file, startByte, partSize, contentRange, progress)
+		if err == nil {
+			if isSuccess(reply.status) {
+				if reply.sent != partSize {
+					return "", fmt.Errorf("%s accepted before request body was sent", operation)
 				}
+				return strings.Trim(reply.header.Get("ETag"), `"`), nil
 			}
-		}()
-
-		var reqBody io.Reader = io.NewSectionReader(file, startByte, partSize)
-		reqBody = &progressSectionReader{
-			r: reqBody,
-			fn: func(n int64) {
-				bytesRead.Add(n)
-				lastProgressAt.Store(time.Now().UnixNano())
-				if progress != nil {
-					progress(n)
-				}
-			},
+			err = uploadStatusError(operation, reply.status)
+			if reply.detail != "" && !errors.Is(err, ErrUploadSessionExpired) {
+				err = fmt.Errorf("%w: %s", err, reply.detail)
+			}
+			if !retryableUploadStatus(reply.status) {
+				return "", err
+			}
 		}
-		request, err := http.NewRequestWithContext(
-			attemptCtx,
-			http.MethodPut,
-			uploadURL,
-			reqBody,
-		)
-		if err != nil {
-			attemptCancel()
+		if attempt == uploadRetryMaxAttempts {
 			return "", err
 		}
-		request.ContentLength = partSize
-		request.Header.Set("Content-Type", contentType)
-		if contentRange != "" {
-			request.Header.Set("Content-Range", contentRange)
-		}
-
-		response, err := c.uploadClient.Do(request)
-		if err != nil {
-			close(stopMonitor)
-			if stalled.Load() {
-				lastErr = fmt.Errorf("%s stalled: no network progress for %s (connection to the storage endpoint may be blocked)", operation, uploadStallTimeout)
-			} else {
-				lastErr = TransferError(err)
-			}
-			attemptCancel()
-			if attempt < uploadRetryMaxAttempts {
-				if waitErr := waitUploadRetry(ctx, attempt); waitErr != nil {
-					return "", waitErr
-				}
-			}
-			continue
-		}
-		if isSuccess(response.StatusCode) {
-			etag := strings.Trim(response.Header.Get("ETag"), `"`)
-			response.Body.Close()
-			close(stopMonitor)
-			attemptCancel()
-			if bytesRead.Load() != partSize {
-				return "", fmt.Errorf("%s accepted before request body was sent", operation)
-			}
-			return etag, nil
-		}
-		body, readErr := io.ReadAll(io.LimitReader(response.Body, 4096))
-		response.Body.Close()
-		close(stopMonitor)
-		attemptCancel()
-		if readErr != nil {
-			lastErr = readErr
-			if attempt < uploadRetryMaxAttempts {
-				if waitErr := waitUploadRetry(ctx, attempt); waitErr != nil {
-					return "", waitErr
-				}
-			}
-			continue
-		}
-
-		if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusGone || response.StatusCode == http.StatusNotFound {
-			return "", fmt.Errorf("%s: HTTP %d: %w", operation, response.StatusCode, ErrUploadSessionExpired)
-		}
-
-		message := strings.TrimSpace(string(body))
-		if message == "" {
-			message = response.Status
-		}
-		lastErr = fmt.Errorf("%s failed: %s", operation, message)
-		if !retryableUploadStatus(response.StatusCode) || attempt == uploadRetryMaxAttempts {
-			return "", lastErr
-		}
-		if waitErr := waitUploadRetry(ctx, attempt); waitErr != nil {
-			return "", waitErr
+		if err := waitUploadRetry(ctx, attempt); err != nil {
+			return "", err
 		}
 	}
-	return "", lastErr
 }
 
 var ErrUploadSessionExpired = errors.New("storage upload URL expired or no longer usable")

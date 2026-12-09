@@ -9,7 +9,7 @@ OpenList / 本地文件 → Emos 异步转存面板。
 - **缓存管理** — 下载缓存目录可视化，识别孤儿/临时分片/任务引用文件，批量清理
 - **TMDB 匹配** — 搜片名取 ID，进目录自动猜剧名
 - **内建下载器** — 支持强 ETag 的源站可多线程分段、断点续传；无法验证文件版本时改用完整 GET，避免拼接不同版本
-- **Emos 上传** — OneDrive 按 320 KiB 对齐分片，R2 单对象整文件 PUT，multipart 按已确认的 ETag 续传
+- **Emos 上传** — Google Drive 按服务端确认位置续传，OneDrive 按 320 KiB 对齐分片，R2 单对象整文件 PUT，multipart 按已确认的 ETag 续传
 - **文件名解析** — `S01E02`、`[Show][25][BIG5][1080P]`、`入青云01.mp4`、`EP03`、`第04集`、`Season II` 等
 - **实时进度** — 每秒采样传给 HTTP 的字节估算速度（含重传，不是网卡瞬时带宽）；上传进度只累计服务端确认的字节。R2 大文件可有速度而进度暂时为 0
 - **SQLite 存储** — 任务进度高频写入不再卡在 JSON 文件上
@@ -25,13 +25,19 @@ curl -fsSL https://raw.githubusercontent.com/binaryu/emosup/main/scripts/install
 
 打开 `http://服务器IP:端口`，默认账号 **`admin` / `admin`**（请立刻改密码）。
 
-### 从 v1.4.4 及以前升级到 v1.5.0
+### 上传到 Google Drive
+
+在 **系统配置 → Emos 后端 → 存储位置** 选择 **Google Drive**，保存后再创建任务。需要有权使用该存储的 Emos Token，不需要填写个人 Google 账号或 OAuth 凭据。已有任务沿用创建时的存储位置。
+
+面板使用 Emos 签发的上传会话。断线后先查询 Drive 已收到的字节，再从下一个字节继续；已上传的部分不计入本次速度。只有 Drive 确认整个文件后，才向 Emos 保存媒体记录。若会话过期，重试任务会重新申请会话。
+
+### 从 v1.4.4 及以前升级到 v1.5.1
 
 先停止服务并备份实际的 `EMOSUP_DATA_DIR`、`emosup.env` 和自建文件；不要只复制运行中的 `emosup.db`，它可能还有 WAL。**不要用旧版面板或安装目录中旧的 install.sh 执行本次升级**：旧程序会清理安装目录。Linux 二进制部署请使用本版脚本（自定义安装需补上 `--dir 实际目录`）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/binaryu/emosup/v1.5.0/scripts/install.sh -o /tmp/emosup-v1.5.0-install.sh
-sudo bash /tmp/emosup-v1.5.0-install.sh update --version v1.5.0
+curl -fsSL https://raw.githubusercontent.com/binaryu/emosup/v1.5.1/scripts/install.sh -o /tmp/emosup-v1.5.1-install.sh
+sudo bash /tmp/emosup-v1.5.1-install.sh update --version v1.5.1
 ```
 
 已有非 systemd 部署可加 `--no-systemd`，升级后手动重启。Docker 部署更新镜像并重建容器，不使用 install.sh。回退时先停服务，再恢复一套匹配的旧程序和升级前的数据备份。已经由旧版本上报成功的 R2 对象不会自动修复；如发现截断，请从保留的原文件重新上传。

@@ -85,6 +85,24 @@ func (e *UploadExecutor) startUploadProgress(ctx context.Context, task model.Tas
 	return p, nil
 }
 
+// restore uses the remote session's initial offset, even if it is behind the
+// local checkpoint. Previously stored bytes are not this attempt's traffic.
+func (p *uploadProgress) restore(n int64) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+	if n < 0 || n > p.total || p.sent.Load() != 0 {
+		return p.fail(fmt.Errorf("invalid initial upload checkpoint: %d/%d", n, p.total))
+	}
+	p.confirmed, p.initial = n, n
+	if err := p.persistAndPublish(); err != nil {
+		return p.fail(err)
+	}
+	return nil
+}
+
 func (p *uploadProgress) recordSent(n int64) {
 	if n > 0 {
 		p.sent.Add(n)

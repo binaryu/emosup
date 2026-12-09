@@ -914,6 +914,7 @@ func (s *TaskService) PrepareTaskUpload(_ context.Context, taskID string, totalB
 		if !hasResumableUploadContext(*task) {
 			task.Upload.FileID = ""
 			task.Upload.UploadURL = ""
+			task.Upload.SourceModTimeNS = 0
 			task.Upload.UploadedBytes = 0
 			task.Upload.Progress = 0
 			task.Upload.UploadType = ""
@@ -935,7 +936,7 @@ func (s *TaskService) PrepareTaskUpload(_ context.Context, taskID string, totalB
 	return task, nil
 }
 
-func (s *TaskService) SetUploadContext(_ context.Context, taskID string, result client.EmosUploadTokenResult) (model.Task, error) {
+func (s *TaskService) SetUploadContext(_ context.Context, taskID string, result client.EmosUploadTokenResult, sourceModTimeNS int64) (model.Task, error) {
 	now := time.Now()
 	task, err := s.store.UpdateTask(taskID, func(task *model.Task) error {
 		if task.Status != model.TaskStatusUploading {
@@ -944,6 +945,7 @@ func (s *TaskService) SetUploadContext(_ context.Context, taskID string, result 
 		task.Upload.Storage = firstNonEmptyTaskString(result.Storage, task.Upload.Storage, "default")
 		task.Upload.FileID = strings.TrimSpace(result.FileID)
 		task.Upload.UploadURL = strings.TrimSpace(result.UploadURL)
+		task.Upload.SourceModTimeNS = sourceModTimeNS
 		task.Upload.UploadType = firstNonEmptyTaskString(result.UploadType, task.Upload.UploadType, "onedrive")
 		task.Upload.MultipartSizeMin = result.MultipartSizeMin
 		task.Upload.MultipartSizeMax = result.MultipartSizeMax
@@ -1250,7 +1252,7 @@ func (s *TaskService) RetryTask(ctx context.Context, id string) (model.Task, err
 		return model.Task{}, err
 	}
 	previousStatus, previousRetry := task.Status, task.RetryCount
-	expiredSession := task.Result.ErrorCode == "upload_session_expired"
+	unusableSession := task.Result.ErrorCode == "upload_session_expired" || task.Result.ErrorCode == "local_file_changed"
 	saveOnly := task.Status == model.TaskStatusUploadFailed && task.Result.ErrorStage == "save" && task.Upload.FileID != "" && task.Target.ItemID > 0
 
 	switch task.Status {
@@ -1319,7 +1321,7 @@ func (s *TaskService) RetryTask(ctx context.Context, id string) (model.Task, err
 		}
 
 		// Preserve upload context for resumable uploads when local file is reusable
-		if !expiredSession && nextStatus == model.TaskStatusUploadPending && previousStatus != model.TaskStatusCompleted && hasResumableUploadContext(*task) {
+		if !unusableSession && nextStatus == model.TaskStatusUploadPending && previousStatus != model.TaskStatusCompleted && hasResumableUploadContext(*task) {
 			task.Upload.MediaID = ""
 			task.Upload.Progress = 0
 			task.Upload.Speed = 0
@@ -1329,6 +1331,7 @@ func (s *TaskService) RetryTask(ctx context.Context, id string) (model.Task, err
 		} else {
 			task.Upload.FileID = ""
 			task.Upload.UploadURL = ""
+			task.Upload.SourceModTimeNS = 0
 			task.Upload.UploadType = ""
 			task.Upload.MultipartSizeMin = 0
 			task.Upload.MultipartSizeMax = 0

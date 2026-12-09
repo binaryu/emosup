@@ -606,7 +606,7 @@ const taskColumns = `
   ul_multipart_presigns, ul_multipart_parts, ul_media_id, ul_total_bytes, ul_uploaded_bytes, ul_progress, ul_speed,
   ul_status, ul_save_retry_count, ul_last_save_error,
   result_error_message, result_error_stage, result_error_code, result_last_error_at,
-  created_at, updated_at, finished_at, COALESCE(source_bt_hash, ''), source_bt_file_index`
+  created_at, updated_at, finished_at, COALESCE(source_bt_hash, ''), source_bt_file_index, ul_source_mtime_ns`
 
 func (s *FileStore) taskFromQuery(query string, args ...any) (model.Task, error) {
 	row := s.db.QueryRow(query, args...)
@@ -635,7 +635,7 @@ func scanTask(row scannable) (model.Task, error) {
 		&t.Upload.TotalBytes, &t.Upload.UploadedBytes, &t.Upload.Progress, &t.Upload.Speed,
 		&t.Upload.Status, &t.Upload.SaveRetryCount, &t.Upload.LastSaveError,
 		&t.Result.ErrorMessage, &t.Result.ErrorStage, &t.Result.ErrorCode, &lastErr,
-		&created, &updated, &finished, &t.Source.BTHash, &t.Source.BTFileIndex,
+		&created, &updated, &finished, &t.Source.BTHash, &t.Source.BTFileIndex, &t.Upload.SourceModTimeNS,
 	)
 	if err != nil {
 		return model.Task{}, err
@@ -742,7 +742,7 @@ INSERT INTO tasks(
   ul_multipart_presigns, ul_multipart_parts, ul_media_id, ul_total_bytes, ul_uploaded_bytes, ul_progress, ul_speed,
   ul_status, ul_save_retry_count, ul_last_save_error,
   result_error_message, result_error_stage, result_error_code, result_last_error_at,
-  created_at, updated_at, finished_at, source_bt_hash, source_bt_file_index
+  created_at, updated_at, finished_at, source_bt_hash, source_bt_file_index, ul_source_mtime_ns
 ) VALUES (
   ?,?,?,?,?,?,?,
   ?,?,?,?,?,
@@ -753,7 +753,7 @@ INSERT INTO tasks(
   ?,?,?,?,?,?,?,
   ?,?,?,
   ?,?,?,?,
-  ?,?,?,?,?
+  ?,?,?,?,?,?
 )
 ON CONFLICT(id) DO UPDATE SET
   scan_session_id=excluded.scan_session_id, scan_item_id=excluded.scan_item_id, status=excluded.status,
@@ -776,7 +776,8 @@ ON CONFLICT(id) DO UPDATE SET
   result_error_message=excluded.result_error_message, result_error_stage=excluded.result_error_stage,
   result_error_code=excluded.result_error_code, result_last_error_at=excluded.result_last_error_at,
   updated_at=excluded.updated_at, finished_at=excluded.finished_at,
-  source_bt_hash=excluded.source_bt_hash, source_bt_file_index=excluded.source_bt_file_index`,
+  source_bt_hash=excluded.source_bt_hash, source_bt_file_index=excluded.source_bt_file_index,
+  ul_source_mtime_ns=excluded.ul_source_mtime_ns`,
 		task.ID, task.ScanSessionID, task.ScanItemID, string(task.Status), boolToInt(task.Paused), task.RetryCount, boolToInt(task.KeepLocalFile),
 		task.Source.Type, task.Source.Path, task.Source.RawURL, task.Source.FileName, task.Source.FileSize,
 		season, episode, boolToInt(task.Parsed.IsSpecial),
@@ -789,7 +790,7 @@ ON CONFLICT(id) DO UPDATE SET
 		task.Upload.TotalBytes, task.Upload.UploadedBytes, task.Upload.Progress, task.Upload.Speed,
 		task.Upload.Status, task.Upload.SaveRetryCount, task.Upload.LastSaveError,
 		task.Result.ErrorMessage, task.Result.ErrorStage, task.Result.ErrorCode, lastErr,
-		formatTime(task.CreatedAt), formatTime(task.UpdatedAt), finished, strings.ToLower(task.Source.BTHash), task.Source.BTFileIndex,
+		formatTime(task.CreatedAt), formatTime(task.UpdatedAt), finished, strings.ToLower(task.Source.BTHash), task.Source.BTFileIndex, task.Upload.SourceModTimeNS,
 	)
 	return err
 }

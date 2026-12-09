@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   ul_file_id TEXT NOT NULL DEFAULT '',
   ul_upload_url TEXT NOT NULL DEFAULT '',
   ul_upload_type TEXT NOT NULL DEFAULT '',
+  ul_source_mtime_ns INTEGER NOT NULL DEFAULT 0,
   ul_multipart_size_min INTEGER NOT NULL DEFAULT 0,
   ul_multipart_size_max INTEGER NOT NULL DEFAULT 0,
   ul_multipart_presigns TEXT NOT NULL DEFAULT '[]',
@@ -127,6 +128,7 @@ func migrate(db *sql.DB) error {
 	for _, c := range []struct{ table, name, definition string }{
 		{"tasks", "dl_etag", "TEXT NOT NULL DEFAULT ''"},
 		{"tasks", "ul_upload_type", "TEXT NOT NULL DEFAULT ''"},
+		{"tasks", "ul_source_mtime_ns", "INTEGER NOT NULL DEFAULT 0"},
 		{"tasks", "ul_multipart_size_min", "INTEGER NOT NULL DEFAULT 0"},
 		{"tasks", "ul_multipart_size_max", "INTEGER NOT NULL DEFAULT 0"},
 		{"tasks", "ul_multipart_presigns", "TEXT NOT NULL DEFAULT '[]'"},
