@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"os"
 	"strings"
 	"time"
@@ -9,6 +11,25 @@ import (
 	"emosup/backend/internal/model"
 	"emosup/backend/internal/utils"
 )
+
+var ErrDuplicateBTTask = errors.New("BT 文件已有转存任务")
+
+// The transaction holds the store writer lock, so retries/updates and new
+// scans enforce the same identity rule without a check-then-write race.
+func conflictingBTTask(ctx context.Context, tx *sql.Tx, task model.Task) (string, error) {
+	if task.Source.BTHash == "" || task.Source.BTFileIndex == nil || task.Status == model.TaskStatusCanceled {
+		return "", nil
+	}
+	var id string
+	err := tx.QueryRowContext(ctx, `SELECT id FROM tasks
+WHERE source_bt_hash = ? COLLATE NOCASE AND source_bt_file_index = ?
+  AND target_item_type = ? AND target_item_id = ? AND status <> ? AND id <> ? LIMIT 1`,
+		task.Source.BTHash, *task.Source.BTFileIndex, task.Target.ItemType, task.Target.ItemID, string(model.TaskStatusCanceled), task.ID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
+}
 
 type TaskBatchCreateFailure struct {
 	ItemID string `json:"item_id"`
@@ -86,6 +107,27 @@ WHERE scan_session_id = ? AND scan_item_id <> ''`, scanID)
 			result.Failed = append(result.Failed, TaskBatchCreateFailure{ItemID: itemID, Reason: "active task already exists for scan item"})
 			continue
 		}
+		existingID, err := conflictingBTTask(ctx, tx.Tx, task)
+		if err != nil {
+			return result, err
+		}
+		if existingID != "" {
+			result.Failed = append(result.Failed, TaskBatchCreateFailure{ItemID: itemID, Reason: "BT 文件已有关联任务，请查看或重试: " + existingID})
+			continue
+		}
+		// Consume the same confirmed target the caller reviewed, inside the write transaction.
+		res, err := tx.ExecContext(ctx, `DELETE FROM scan_items WHERE scan_session_id=? AND id=? AND confirmed=1 AND selected_item_type=? AND selected_item_id=?`, scanID, itemID, task.Target.ItemType, task.Target.ItemID)
+		if err != nil {
+			return result, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return result, err
+		}
+		if n != 1 {
+			result.Failed = append(result.Failed, TaskBatchCreateFailure{ItemID: itemID, Reason: "scan item was removed or its selection changed"})
+			continue
+		}
 		if err := upsertTaskTx(ctx, tx.Tx, task); err != nil {
 			return result, err
 		}
@@ -101,12 +143,6 @@ WHERE scan_session_id = ? AND scan_item_id <> ''`, scanID)
 		seen[itemID] = struct{}{}
 		activeByItemID[itemID] = struct{}{}
 		result.Created = append(result.Created, task)
-	}
-
-	for _, task := range result.Created {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM scan_items WHERE scan_session_id = ? AND id = ?`, scanID, task.ScanItemID); err != nil {
-			return result, err
-		}
 	}
 
 	if len(result.Created) > 0 {
@@ -166,4 +202,3 @@ func (s *FileStore) CreateManualTasks(ctx context.Context, tasks []model.Task) (
 	}
 	return result, nil
 }
-

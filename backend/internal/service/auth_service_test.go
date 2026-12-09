@@ -78,7 +78,7 @@ func TestMergeAuthOnSaveKeepsSecretsAndHashesPassword(t *testing.T) {
 
 	incoming := model.DefaultAppConfig()
 	incoming.Auth.Username = "ops"
-	incoming.Auth.Password = "" // keep
+	incoming.Auth.Password = ""  // keep
 	incoming.Auth.JWTSecret = "" // keep
 	incoming.Auth.TokenTTLHours = 24
 
@@ -92,8 +92,8 @@ func TestMergeAuthOnSaveKeepsSecretsAndHashesPassword(t *testing.T) {
 	if merged.Auth.Password != existing.Auth.Password {
 		t.Fatal("password should be preserved when empty")
 	}
-	if merged.Auth.JWTSecret != existing.Auth.JWTSecret {
-		t.Fatal("jwt secret should be preserved when empty")
+	if merged.Auth.JWTSecret == existing.Auth.JWTSecret || merged.Auth.JWTSecret == "" {
+		t.Fatal("renaming the login must invalidate existing sessions")
 	}
 	if merged.Auth.TokenTTLHours != 24 {
 		t.Fatalf("ttl = %d, want 24", merged.Auth.TokenTTLHours)

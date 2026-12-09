@@ -87,6 +87,8 @@ type ListTasksRequest struct {
 	Status   string
 	Page     int
 	PageSize int
+	ScanID   string
+	IDs      string
 }
 
 func NewTaskService(store *store.FileStore, openListClients ...client.OpenListClient) *TaskService {
@@ -191,7 +193,24 @@ func (s *TaskService) BatchCreateTasks(ctx context.Context, req BatchCreateTasks
 			result.Failed = append(result.Failed, FailedTaskItem{ItemID: itemID, Reason: reason})
 			continue
 		}
-		tasksToCreate = append(tasksToCreate, newTaskFromScan(scan, scanItem, cfg.Emos.Storage, cfg.Local.Root, cfg.Download.Dir, keepLocalFile))
+		task := newTaskFromScan(scan, scanItem, cfg.Emos.Storage, ResolveLocalMediaRoot(cfg.Local.Root, cfg.Download.Dir, s.store.Root()), cfg.Download.Dir, keepLocalFile)
+		if task.Source.BTHash != "" {
+			realPath, pathErr := filepath.EvalSymlinks(task.Download.LocalPath)
+			info, statErr := os.Stat(task.Download.LocalPath)
+			if pathErr != nil || statErr != nil || !filepath.IsAbs(task.Download.LocalPath) || realPath != task.Download.LocalPath || !info.Mode().IsRegular() || info.Size() != task.Source.FileSize {
+				result.Failed = append(result.Failed, FailedTaskItem{ItemID: itemID, Reason: "BT 文件已移动、发生变化或不可访问，请重新扫描"})
+				continue
+			}
+		} else if isDiskSource(task.Source.Type) {
+			file, err := NewLocalService(s.store).verifiedFile(scanItem.OpenListPath, task.Source.FileSize)
+			if err != nil {
+				result.Failed = append(result.Failed, FailedTaskItem{ItemID: itemID, Reason: err.Error()})
+				continue
+			}
+			task.Download.LocalPath = file.Path
+			task.Download.TotalBytes, task.Download.CompletedBytes, task.Source.FileSize, task.Upload.TotalBytes = file.Size, file.Size, file.Size, file.Size
+		}
+		tasksToCreate = append(tasksToCreate, task)
 	}
 
 	if len(tasksToCreate) > 0 {
@@ -228,6 +247,9 @@ func (s *TaskService) CreateManualTasks(ctx context.Context, req CreateManualTas
 		keepLocalFile = *req.KeepLocalFile
 	}
 
+	if strings.EqualFold(req.Source, "bt") {
+		keepLocalFile = true
+	}
 	isLocal := isDiskSource(req.Source)
 	storage := cfg.Emos.Storage
 	if strings.TrimSpace(storage) == "" {
@@ -266,6 +288,10 @@ func (s *TaskService) CreateManualTasks(ctx context.Context, req CreateManualTas
 		if fileName == "" {
 			fileName = filepath.Base(itemPath)
 		}
+		if fileName == "." || fileName == ".." || strings.ContainsAny(fileName, "/\\\x00") {
+			result.Failed = append(result.Failed, FailedTaskItem{ItemID: fileName, Reason: "invalid file name"})
+			continue
+		}
 		itemType := strings.ToLower(strings.TrimSpace(item.ItemType))
 		if itemType != "ve" && itemType != "vl" {
 			result.Failed = append(result.Failed, FailedTaskItem{ItemID: fileName, Reason: "item_type must be 've' or 'vl'"})
@@ -277,7 +303,8 @@ func (s *TaskService) CreateManualTasks(ctx context.Context, req CreateManualTas
 		}
 
 		rawURL := ""
-		fileSize := item.FileSize
+		fileSize := max(int64(0), item.FileSize)
+		var completedBytes int64
 		if !isLocal {
 			if s.openListClient != nil && openListAccess.BaseURL != "" {
 				if rLink, rErr := s.openListClient.GetRawLink(ctx, openListAccess, itemPath); rErr == nil {
@@ -306,19 +333,13 @@ func (s *TaskService) CreateManualTasks(ctx context.Context, req CreateManualTas
 				sourceType = "local"
 			}
 			status = model.TaskStatusUploadPending
-			localRoot := resolveLocalMediaRoot(cfg.Local.Root, cfg.Download.Dir)
-			cleanRel := filepath.Clean(strings.TrimPrefix(filepath.Clean(itemPath), "/"))
-			localPath = filepath.Join(localRoot, cleanRel)
-			downloadStatus = "complete"
-			downloadProgress = 100
-			uploadStatus = "pending"
-
-			// If fileSize was 0, try to stat local file
-			if fileSize <= 0 {
-				if fi, statErr := os.Stat(localPath); statErr == nil {
-					fileSize = fi.Size()
-				}
+			file, err := NewLocalService(s.store).verifiedFile(itemPath, fileSize)
+			if err != nil {
+				result.Failed = append(result.Failed, FailedTaskItem{ItemID: fileName, Reason: err.Error()})
+				continue
 			}
+			localPath, fileSize, completedBytes = file.Path, file.Size, file.Size
+			downloadStatus, downloadProgress = "complete", 100
 		}
 
 		task := model.Task{
@@ -348,7 +369,7 @@ func (s *TaskService) CreateManualTasks(ctx context.Context, req CreateManualTas
 			},
 			Download: model.TaskDownload{
 				TotalBytes:     fileSize,
-				CompletedBytes: fileSize,
+				CompletedBytes: completedBytes,
 				LocalPath:      localPath,
 				Status:         downloadStatus,
 				Progress:       downloadProgress,
@@ -380,83 +401,68 @@ func (s *TaskService) CreateManualTasks(ctx context.Context, req CreateManualTas
 	return result, nil
 }
 
-func (s *TaskService) ListAllTaskIDs(_ context.Context, statusFilter string) ([]string, error) {
-	tasks, err := s.store.ListTasks()
-	if err != nil {
-		return nil, err
+func taskFilterIDs(req ListTasksRequest) (map[string]struct{}, error) {
+	ids := make(map[string]struct{})
+	if len(req.ScanID) > 128 || len(req.IDs) > 6000 {
+		return nil, newTaskServiceError(http.StatusBadRequest, "task batch filter is too long")
 	}
-	ids := make([]string, 0, len(tasks))
-	for _, task := range tasks {
-		if !statusMatches(task.Status, statusFilter) {
-			continue
+	if req.IDs == "" {
+		return ids, nil
+	}
+	parts := strings.Split(req.IDs, ",")
+	if len(parts) > 100 {
+		return nil, newTaskServiceError(http.StatusBadRequest, "task batch filter supports at most 100 ids")
+	}
+	for _, id := range parts {
+		id = strings.TrimSpace(id)
+		if id == "" || len(id) > 128 {
+			return nil, newTaskServiceError(http.StatusBadRequest, "invalid task id filter")
 		}
-		ids = append(ids, task.ID)
+		ids[id] = struct{}{}
 	}
 	return ids, nil
 }
 
-func (s *TaskService) ListTasks(_ context.Context, req ListTasksRequest) (model.TaskListResult, error) {
-	tasks, err := s.store.ListTasks()
+func newTaskFilter(req ListTasksRequest) (store.TaskFilter, error) {
+	ids, err := taskFilterIDs(req)
+	if err != nil {
+		return store.TaskFilter{}, err
+	}
+	if len(req.Status) > 512 {
+		return store.TaskFilter{}, newTaskServiceError(http.StatusBadRequest, "status filter is too long")
+	}
+	f := store.TaskFilter{ScanID: req.ScanID}
+	for id := range ids {
+		f.IDs = append(f.IDs, id)
+	}
+	if req.Status != "" {
+		for _, status := range strings.Split(req.Status, ",") {
+			f.Statuses = append(f.Statuses, strings.TrimSpace(status))
+		}
+	}
+	return f, nil
+}
+func (s *TaskService) ListAllTaskIDs(ctx context.Context, req ListTasksRequest) ([]string, error) {
+	f, err := newTaskFilter(req)
+	if err != nil {
+		return nil, err
+	}
+	return s.store.TaskIDs(ctx, f)
+}
+func (s *TaskService) ListTasks(ctx context.Context, req ListTasksRequest) (model.TaskListResult, error) {
+	f, err := newTaskFilter(req)
 	if err != nil {
 		return model.TaskListResult{}, err
 	}
+	size := req.PageSize
+	if size <= 0 {
+		size = 20
+	}
+	return s.store.TaskPage(ctx, f, max(1, req.Page), min(100, size))
+}
 
-	filtered := make([]model.Task, 0, len(tasks))
-	for _, task := range tasks {
-		if !statusMatches(task.Status, req.Status) {
-			continue
-		}
-		filtered = append(filtered, task)
-	}
-
-	// Sort by season/episode (fixed S1E1 → E2 → … order), then filename, then
-	// id: no status grouping and no unstable tie order, so the queue does not
-	// reshuffle as tasks change status or on repeated fetches.
-	sort.Slice(filtered, func(i, j int) bool {
-		si := taskSeason(filtered[i])
-		sj := taskSeason(filtered[j])
-		if si != sj {
-			return si < sj
-		}
-		ei := taskEpisode(filtered[i])
-		ej := taskEpisode(filtered[j])
-		if ei != ej {
-			return ei < ej
-		}
-		if filtered[i].Source.FileName != filtered[j].Source.FileName {
-			return filtered[i].Source.FileName < filtered[j].Source.FileName
-		}
-		return filtered[i].ID < filtered[j].ID
-	})
-
-	page := req.Page
-	if page <= 0 {
-		page = 1
-	}
-	pageSize := req.PageSize
-	if pageSize <= 0 {
-		pageSize = 20
-	}
-	if pageSize > 100 {
-		pageSize = 100
-	}
-
-	total := len(filtered)
-	start := (page - 1) * pageSize
-	if start > total {
-		start = total
-	}
-	end := start + pageSize
-	if end > total {
-		end = total
-	}
-
-	return model.TaskListResult{
-		Items:    filtered[start:end],
-		Total:    total,
-		Page:     page,
-		PageSize: pageSize,
-	}, nil
+func (s *TaskService) SchedulingTasks(ctx context.Context) ([]model.Task, error) {
+	return s.store.SchedulingTasks(ctx)
 }
 
 func (s *TaskService) ListAllTasks(_ context.Context) ([]model.Task, error) {
@@ -570,15 +576,22 @@ func (s *TaskService) BatchResumeTasks(ctx context.Context, ids []string) (resum
 	return
 }
 
+// PauseTask stops subsequent scheduling without interrupting the current execution.
 func (s *TaskService) PauseTask(ctx context.Context, id string) (model.Task, error) {
 	now := time.Now()
 	task, err := s.store.UpdateTask(id, func(task *model.Task) error {
+		switch task.Status {
+		case model.TaskStatusQueued, model.TaskStatusDownloading, model.TaskStatusDownloadCompleted,
+			model.TaskStatusUploadPending, model.TaskStatusUploading, model.TaskStatusSaving:
+		default:
+			return newTaskServiceError(http.StatusBadRequest, fmt.Sprintf("task status %q cannot pause scheduling", task.Status))
+		}
 		task.Paused = true
 		task.UpdatedAt = now
 		return nil
 	})
 	if err == nil {
-		_ = s.appendTaskLog(id, "info", "task paused")
+		_ = s.appendTaskLog(id, "info", "task scheduling paused; current execution will continue")
 	}
 	return task, err
 }
@@ -591,7 +604,7 @@ func (s *TaskService) ResumeTask(ctx context.Context, id string) (model.Task, er
 		return nil
 	})
 	if err == nil {
-		_ = s.appendTaskLog(id, "info", "task resumed")
+		_ = s.appendTaskLog(id, "info", "task scheduling resumed")
 	}
 	return task, err
 }
@@ -622,29 +635,23 @@ func (s *TaskService) DeleteTask(ctx context.Context, id string) error {
 		return newTaskServiceError(http.StatusBadRequest, "cannot delete an active task, cancel it first")
 	}
 
-	// Remove downloaded file (best-effort, with cleanup log)
-	s.removeTaskDownloadedFiles(task)
-
-	err = s.store.DeleteTask(task.ID)
+	removed, err := s.store.DeleteTaskIfUnchanged(ctx, task)
 	if err != nil {
 		return err
 	}
-
-	if err := s.appendTaskLog(task.ID, "info", "task deleted"); err != nil {
-		// log file already removed, ignore
-		_ = err
+	if !removed {
+		return newTaskServiceError(http.StatusConflict, "task changed before deletion; refresh and try again")
 	}
-
+	s.removeTaskDownloadedFiles(task)
 	return nil
 }
 
 func (s *TaskService) removeTaskDownloadedFiles(task model.Task) {
-	// Tasks flagged to keep local files (BT/PT seeding) are never deleted.
-	if task.KeepLocalFile {
+	if s.shouldKeepTaskFile(task) {
 		return
 	}
 
-	localPath := strings.TrimSpace(task.Download.LocalPath)
+	localPath := toContainerPath(strings.TrimSpace(task.Download.LocalPath))
 	if localPath == "" {
 		return
 	}
@@ -656,6 +663,9 @@ func (s *TaskService) removeTaskDownloadedFiles(task model.Task) {
 		log.Printf("[delete] removed downloaded file: task=%s path=%s", task.ID, localPath)
 	}
 
+	if isDiskSource(task.Source.Type) {
+		return
+	} // .partmulti is never ours beside an original media file.
 	// Remove any multi-thread temp file
 	partPath := localPath + ".partmulti"
 	if err := os.Remove(partPath); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -693,45 +703,8 @@ func (s *TaskService) GetTaskLog(ctx context.Context, id string) (model.TaskLog,
 	return taskLog, nil
 }
 
-func (s *TaskService) GetTaskStats(_ context.Context) (model.TaskStats, error) {
-	tasks, err := s.store.ListTasks()
-	if err != nil {
-		return model.TaskStats{}, err
-	}
-
-	stats := model.TaskStats{}
-	for _, task := range tasks {
-		stats.Total++
-		switch task.Status {
-		case model.TaskStatusQueued:
-			stats.Queued++
-		case model.TaskStatusDownloading, model.TaskStatusUploading, model.TaskStatusSaving:
-			stats.Active++
-		case model.TaskStatusCanceled:
-			stats.Canceled++
-		case model.TaskStatusCompleted:
-			stats.Completed++
-		case model.TaskStatusDownloadFailed, model.TaskStatusUploadFailed:
-			stats.Failed++
-		}
-	}
-
-	return stats, nil
-}
-
-// statusMatches reports whether the task status is listed in a comma-separated
-// status filter ("" matches everything). Composite filters let the UI group
-// statuses such as "进行中" or "失败异常" in one query.
-func statusMatches(status model.TaskStatus, filter string) bool {
-	if filter == "" {
-		return true
-	}
-	for _, wanted := range strings.Split(filter, ",") {
-		if string(status) == strings.TrimSpace(wanted) {
-			return true
-		}
-	}
-	return false
+func (s *TaskService) GetTaskStats(ctx context.Context) (model.TaskStats, error) {
+	return s.store.TaskStats(ctx)
 }
 
 func (s *TaskService) PrepareTaskDownload(ctx context.Context, taskID string) (model.Task, error) {
@@ -750,11 +723,11 @@ func (s *TaskService) PrepareTaskDownload(ctx context.Context, taskID string) (m
 
 	now := time.Now()
 	task, err := s.store.UpdateTask(taskID, func(task *model.Task) error {
+		if task.Paused {
+			return newTaskServiceError(http.StatusConflict, "task scheduling is paused; cannot start download")
+		}
 		if task.Status != model.TaskStatusQueued {
 			return newTaskServiceError(http.StatusBadRequest, fmt.Sprintf("task status %q cannot start download", task.Status))
-		}
-		if strings.TrimSpace(task.Source.RawURL) == "" {
-			return newTaskServiceError(http.StatusBadRequest, "task source.raw_url is required")
 		}
 
 		fileName := buildDownloadFileName(*task)
@@ -765,7 +738,7 @@ func (s *TaskService) PrepareTaskDownload(ctx context.Context, taskID string) (m
 		task.Download.SaveDir = downloadDir
 		task.Download.LocalPath = filepath.Join(toContainerPath(downloadDir), fileName)
 		task.Download.Status = "starting"
-		task.Download.TotalBytes = maxInt64(task.Download.TotalBytes, task.Source.FileSize)
+		task.Download.TotalBytes = task.Source.FileSize
 		task.Download.CompletedBytes = 0
 		task.Download.Progress = 0
 		task.Download.Speed = 0
@@ -781,15 +754,24 @@ func (s *TaskService) PrepareTaskDownload(ctx context.Context, taskID string) (m
 	return task, nil
 }
 
-func (s *TaskService) SyncDownloadStatus(_ context.Context, taskID string, dlStatus client.DownloadStatus) (model.Task, error) {
+func (s *TaskService) SyncDownloadStatus(ctx context.Context, taskID string, dlStatus client.DownloadStatus) (model.Task, error) {
 	now := time.Now()
 	return s.store.UpdateTask(taskID, func(task *model.Task) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		task.UpdatedAt = now
 		task.Download.Status = dlStatus.Status
-		// The total may understate the real file (stale scan size, missing
-		// Content-Length); never let completed exceed it, so progress bars
-		// can't show done > total.
-		task.Download.TotalBytes = maxInt64(maxInt64(task.Download.TotalBytes, dlStatus.TotalLength), dlStatus.CompletedLength)
+		if task.Status != model.TaskStatusDownloading {
+			return newTaskServiceError(http.StatusConflict, "task is no longer downloading")
+		}
+		if dlStatus.TotalLength < 0 || dlStatus.CompletedLength < 0 ||
+			(dlStatus.TotalLength > 0 && dlStatus.CompletedLength > dlStatus.TotalLength) {
+			return newTaskServiceError(http.StatusBadRequest, "invalid download byte counts")
+		}
+		// The executor reports the HTTP total, or 0 when unknown. Neither
+		// stale scan metadata nor an old retry's counters can override it.
+		task.Download.TotalBytes = dlStatus.TotalLength
 		task.Download.CompletedBytes = dlStatus.CompletedLength
 		task.Download.Progress = calculateProgress(task.Download.CompletedBytes, task.Download.TotalBytes)
 		task.Download.Speed = dlStatus.DownloadSpeed
@@ -807,10 +789,16 @@ func (s *TaskService) MarkDownloadFailed(ctx context.Context, taskID, message st
 	return s.MarkDownloadFailedWithDetails(ctx, taskID, "download", "download_failed", message)
 }
 
-func (s *TaskService) MarkDownloadFailedWithDetails(_ context.Context, taskID, stage, code, message string) (model.Task, error) {
+func (s *TaskService) MarkDownloadFailedWithDetails(ctx context.Context, taskID, stage, code, message string) (model.Task, error) {
 	now := time.Now()
 	trimmedMessage := strings.TrimSpace(message)
 	task, err := s.store.UpdateTask(taskID, func(task *model.Task) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if task.Status != model.TaskStatusDownloading && task.Status != model.TaskStatusDownloadCompleted && task.Status != model.TaskStatusQueued {
+			return newTaskServiceError(http.StatusConflict, "task phase has changed")
+		}
 		task.Status = model.TaskStatusDownloadFailed
 		applyTaskError(task, now, stage, code, trimmedMessage)
 		task.Download.Status = "error"
@@ -829,16 +817,39 @@ func (s *TaskService) MarkDownloadFailedWithDetails(_ context.Context, taskID, s
 }
 
 func (s *TaskService) MarkDownloadCompleted(ctx context.Context, taskID string, dlStatus client.DownloadStatus) (model.Task, error) {
+	task, err := s.GetTask(ctx, taskID)
+	if err != nil {
+		return model.Task{}, err
+	}
+	if task.Status != model.TaskStatusDownloading {
+		return model.Task{}, newTaskServiceError(http.StatusConflict, "task is no longer downloading")
+	}
+	localPath := toContainerPath(firstNonEmptyTaskString(firstDownloadFilePath(dlStatus), task.Download.LocalPath))
+	info, err := os.Stat(localPath)
+	if err == nil && (!info.Mode().IsRegular() || info.Size() <= 0) {
+		err = errors.New("downloaded file is not a non-empty regular file")
+	}
+	if err == nil && (dlStatus.TotalLength != info.Size() || dlStatus.CompletedLength != info.Size()) {
+		err = fmt.Errorf("download size mismatch: file=%d total=%d completed=%d", info.Size(), dlStatus.TotalLength, dlStatus.CompletedLength)
+	}
+	if err != nil {
+		failed, markErr := s.MarkDownloadFailedWithDetails(ctx, taskID, "download", "download_file_invalid", err.Error())
+		return failed, firstNonNil(markErr, err)
+	}
+
+	// Publish completion only after validation; persisted totals are actual
+	// file bytes, not the maximum of estimates or previous retry counters.
 	now := time.Now()
-	task, err := s.store.UpdateTask(taskID, func(task *model.Task) error {
+	task, err = s.store.UpdateTask(taskID, func(task *model.Task) error {
+		if task.Status != model.TaskStatusDownloading {
+			return newTaskServiceError(http.StatusConflict, "task is no longer downloading")
+		}
 		task.Download.Status = "complete"
-		task.Download.TotalBytes = maxInt64(task.Download.TotalBytes, dlStatus.TotalLength)
-		task.Download.CompletedBytes = maxInt64(task.Download.TotalBytes, dlStatus.CompletedLength)
+		task.Download.LocalPath = localPath
+		task.Download.TotalBytes = info.Size()
+		task.Download.CompletedBytes = info.Size()
 		task.Download.Progress = 100
 		task.Download.Speed = 0
-		if localPath := firstDownloadFilePath(dlStatus); localPath != "" {
-			task.Download.LocalPath = localPath
-		}
 		task.Status = model.TaskStatusDownloadCompleted
 		task.UpdatedAt = now
 		clearTaskError(task)
@@ -847,25 +858,6 @@ func (s *TaskService) MarkDownloadCompleted(ctx context.Context, taskID string, 
 	if err != nil {
 		return model.Task{}, err
 	}
-
-	if strings.TrimSpace(task.Download.LocalPath) == "" {
-		return s.MarkDownloadFailedWithDetails(ctx, taskID, "download", "download_file_missing", "download completed but local file path is empty")
-	}
-	localPath := toContainerPath(task.Download.LocalPath)
-	info, err := os.Stat(localPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return s.MarkDownloadFailedWithDetails(ctx, taskID, "download", "download_file_missing", "download completed but local file does not exist")
-		}
-		return model.Task{}, err
-	}
-	if info.Size() <= 0 {
-		return s.MarkDownloadFailedWithDetails(ctx, taskID, "download", "download_file_missing", "download completed but local file is empty")
-	}
-	if task.Source.FileSize > 0 && info.Size() < task.Source.FileSize {
-		return s.MarkDownloadFailedWithDetails(ctx, taskID, "download", "download_file_missing", "download completed but local file size is smaller than expected")
-	}
-
 	if err := s.appendTaskLog(task.ID, "info", "download completed"); err != nil {
 		return model.Task{}, err
 	}
@@ -884,7 +876,7 @@ func (s *TaskService) MoveTaskToUploadPending(_ context.Context, taskID string) 
 		task.Download.Speed = 0
 		task.Upload.Status = "pending"
 		task.Upload.Speed = 0
-		task.Upload.TotalBytes = maxInt64(task.Upload.TotalBytes, task.Download.TotalBytes)
+		task.Upload.TotalBytes = task.Download.TotalBytes
 		task.UpdatedAt = now
 		return nil
 	})
@@ -900,6 +892,9 @@ func (s *TaskService) MoveTaskToUploadPending(_ context.Context, taskID string) 
 func (s *TaskService) PrepareTaskUpload(_ context.Context, taskID string, totalBytes int64) (model.Task, error) {
 	now := time.Now()
 	task, err := s.store.UpdateTask(taskID, func(task *model.Task) error {
+		if task.Paused {
+			return newTaskServiceError(http.StatusConflict, "task scheduling is paused; cannot start upload")
+		}
 		if task.Status != model.TaskStatusUploadPending {
 			return newTaskServiceError(http.StatusBadRequest, fmt.Sprintf("task status %q cannot start upload", task.Status))
 		}
@@ -926,10 +921,9 @@ func (s *TaskService) PrepareTaskUpload(_ context.Context, taskID string, totalB
 			task.Upload.MultipartSizeMax = 0
 			task.Upload.MultipartPresigns = nil
 			task.Upload.MultipartParts = nil
-		} else {
-			task.Upload.Progress = 0
 		}
-		task.Upload.TotalBytes = maxInt64(maxInt64(task.Source.FileSize, task.Download.TotalBytes), totalBytes)
+		task.Upload.TotalBytes = totalBytes
+		task.Upload.Progress = calculateProgress(task.Upload.UploadedBytes, totalBytes)
 		return nil
 	})
 	if err != nil {
@@ -997,9 +991,18 @@ func (s *TaskService) SetMultipartPresigns(_ context.Context, taskID string, chu
 	return task, nil
 }
 
-func (s *TaskService) RecordMultipartPart(_ context.Context, taskID string, retryCount int, part model.UploadMultipartPart, progress client.EmosUploadProgress) (model.Task, error) {
+func (s *TaskService) RecordMultipartPart(ctx context.Context, taskID string, retryCount int, part model.UploadMultipartPart, progress client.EmosUploadProgress) (model.Task, error) {
 	now := time.Now()
 	return s.store.UpdateTask(taskID, func(task *model.Task) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if part.Number <= 0 || strings.TrimSpace(part.ETag) == "" {
+			return newTaskServiceError(http.StatusBadRequest, "multipart acknowledgement requires a part number and ETag")
+		}
+		if progress.TotalBytes <= 0 || progress.UploadedBytes < 0 || progress.UploadedBytes > progress.TotalBytes || progress.Speed < 0 {
+			return newTaskServiceError(http.StatusBadRequest, "invalid upload progress")
+		}
 		if task.Status != model.TaskStatusUploading {
 			return newTaskServiceError(http.StatusBadRequest, fmt.Sprintf("task status %q cannot record multipart part", task.Status))
 		}
@@ -1021,7 +1024,7 @@ func (s *TaskService) RecordMultipartPart(_ context.Context, taskID string, retr
 		}
 		task.Upload.MultipartParts = parts
 		task.Upload.Status = "uploading"
-		task.Upload.TotalBytes = maxInt64(task.Upload.TotalBytes, progress.TotalBytes)
+		task.Upload.TotalBytes = progress.TotalBytes
 		task.Upload.UploadedBytes = maxInt64(task.Upload.UploadedBytes, progress.UploadedBytes)
 		task.Upload.Progress = calculateProgress(task.Upload.UploadedBytes, task.Upload.TotalBytes)
 		task.Upload.Speed = progress.Speed
@@ -1030,13 +1033,21 @@ func (s *TaskService) RecordMultipartPart(_ context.Context, taskID string, retr
 	})
 }
 
-func (s *TaskService) SyncUploadProgress(_ context.Context, taskID string, progress client.EmosUploadProgress) (model.Task, error) {
+func (s *TaskService) SyncUploadProgress(ctx context.Context, taskID string, retryCount int, progress client.EmosUploadProgress) (model.Task, error) {
 	now := time.Now()
 	return s.store.UpdateTask(taskID, func(task *model.Task) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if task.Status != model.TaskStatusUploading || task.RetryCount != retryCount {
+			return newTaskServiceError(http.StatusConflict, "upload attempt is no longer active")
+		}
+		if progress.TotalBytes <= 0 || progress.UploadedBytes < 0 || progress.UploadedBytes > progress.TotalBytes || progress.Speed < 0 {
+			return newTaskServiceError(http.StatusBadRequest, "invalid upload progress")
+		}
 		task.UpdatedAt = now
-		task.Status = model.TaskStatusUploading
 		task.Upload.Status = "uploading"
-		task.Upload.TotalBytes = maxInt64(task.Upload.TotalBytes, progress.TotalBytes)
+		task.Upload.TotalBytes = progress.TotalBytes
 		task.Upload.UploadedBytes = progress.UploadedBytes
 		task.Upload.Progress = calculateProgress(task.Upload.UploadedBytes, task.Upload.TotalBytes)
 		task.Upload.Speed = progress.Speed
@@ -1093,9 +1104,15 @@ func (s *TaskService) RecordSaveRetry(_ context.Context, taskID, message string)
 	return task, nil
 }
 
-func (s *TaskService) MarkUploadCompleted(_ context.Context, taskID, mediaID string) (model.Task, error) {
+func (s *TaskService) MarkUploadCompleted(ctx context.Context, taskID, mediaID string) (model.Task, error) {
 	now := time.Now()
 	task, err := s.store.UpdateTask(taskID, func(task *model.Task) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if task.Status != model.TaskStatusSaving {
+			return newTaskServiceError(http.StatusConflict, "task phase has changed")
+		}
 		task.Status = model.TaskStatusCompleted
 		clearTaskError(task)
 		task.UpdatedAt = now
@@ -1124,10 +1141,16 @@ func (s *TaskService) MarkUploadFailed(ctx context.Context, taskID, message stri
 	return s.MarkUploadFailedWithDetails(ctx, taskID, "upload", "upload_failed", message)
 }
 
-func (s *TaskService) MarkUploadFailedWithDetails(_ context.Context, taskID, stage, code, message string) (model.Task, error) {
+func (s *TaskService) MarkUploadFailedWithDetails(ctx context.Context, taskID, stage, code, message string) (model.Task, error) {
 	now := time.Now()
 	trimmedMessage := strings.TrimSpace(message)
 	task, err := s.store.UpdateTask(taskID, func(task *model.Task) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if task.Status != model.TaskStatusUploading && task.Status != model.TaskStatusUploadPending && task.Status != model.TaskStatusSaving {
+			return newTaskServiceError(http.StatusConflict, "task phase has changed")
+		}
 		task.Status = model.TaskStatusUploadFailed
 		applyTaskError(task, now, stage, code, trimmedMessage)
 		task.UpdatedAt = now
@@ -1226,7 +1249,9 @@ func (s *TaskService) RetryTask(ctx context.Context, id string) (model.Task, err
 	if err != nil {
 		return model.Task{}, err
 	}
-	previousStatus := task.Status
+	previousStatus, previousRetry := task.Status, task.RetryCount
+	expiredSession := task.Result.ErrorCode == "upload_session_expired"
+	saveOnly := task.Status == model.TaskStatusUploadFailed && task.Result.ErrorStage == "save" && task.Upload.FileID != "" && task.Target.ItemID > 0
 
 	switch task.Status {
 	case model.TaskStatusCanceled, model.TaskStatusDownloadFailed, model.TaskStatusUploadFailed, model.TaskStatusCompleted:
@@ -1248,21 +1273,40 @@ func (s *TaskService) RetryTask(ctx context.Context, id string) (model.Task, err
 	}
 
 	reuseLocalFile, localFileSize := hasReusableLocalFile(task)
+	if !saveOnly && isDiskSource(task.Source.Type) && !reuseLocalFile {
+		return model.Task{}, newTaskServiceError(http.StatusBadRequest, "本地/BT 源文件缺失或已变化，请恢复文件或重新扫描，不能作为网盘下载重试")
+	}
 	nextStatus := model.TaskStatusQueued
-	if (previousStatus == model.TaskStatusUploadFailed || previousStatus == model.TaskStatusCanceled) && reuseLocalFile {
+	if reuseLocalFile && (previousStatus == model.TaskStatusUploadFailed || previousStatus == model.TaskStatusCanceled ||
+		(previousStatus == model.TaskStatusCompleted && isDiskSource(task.Source.Type))) {
 		nextStatus = model.TaskStatusUploadPending
 	}
 
 	now := time.Now()
 	task, err = s.store.UpdateTask(task.ID, func(task *model.Task) error {
+		if task.Status != previousStatus || task.RetryCount != previousRetry {
+			return newTaskServiceError(http.StatusConflict, "task changed before retry")
+		}
+		if saveOnly {
+			nextStatus = model.TaskStatusSaving
+		}
 		task.Status = nextStatus
 		task.RetryCount++
 		clearTaskError(task)
 		task.Download.Speed = 0
+		if saveOnly {
+			task.Upload.Status = "saving"
+			task.Upload.Speed = 0
+			task.Upload.SaveRetryCount = 0
+			task.Upload.LastSaveError = ""
+			task.UpdatedAt = now
+			task.FinishedAt = nil
+			return nil
+		}
 
 		if nextStatus == model.TaskStatusUploadPending {
 			task.Download.Status = "complete"
-			task.Download.TotalBytes = maxInt64(task.Source.FileSize, localFileSize)
+			task.Download.TotalBytes = localFileSize
 			task.Download.CompletedBytes = task.Download.TotalBytes
 			task.Download.Progress = 100
 		} else {
@@ -1275,7 +1319,7 @@ func (s *TaskService) RetryTask(ctx context.Context, id string) (model.Task, err
 		}
 
 		// Preserve upload context for resumable uploads when local file is reusable
-		if nextStatus == model.TaskStatusUploadPending && hasResumableUploadContext(*task) {
+		if !expiredSession && nextStatus == model.TaskStatusUploadPending && previousStatus != model.TaskStatusCompleted && hasResumableUploadContext(*task) {
 			task.Upload.MediaID = ""
 			task.Upload.Progress = 0
 			task.Upload.Speed = 0
@@ -1298,12 +1342,19 @@ func (s *TaskService) RetryTask(ctx context.Context, id string) (model.Task, err
 			task.Upload.SaveRetryCount = 0
 			task.Upload.LastSaveError = ""
 		}
-		task.Upload.TotalBytes = maxInt64(maxInt64(task.Source.FileSize, task.Upload.TotalBytes), localFileSize)
+		if nextStatus == model.TaskStatusUploadPending {
+			task.Upload.TotalBytes = localFileSize
+		} else {
+			task.Upload.TotalBytes = 0
+		}
 		task.UpdatedAt = now
 		task.FinishedAt = nil
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, store.ErrDuplicateBTTask) {
+			return model.Task{}, newTaskServiceError(http.StatusConflict, err.Error())
+		}
 		return model.Task{}, err
 	}
 	logMessage := fmt.Sprintf(
@@ -1320,31 +1371,33 @@ func (s *TaskService) RetryTask(ctx context.Context, id string) (model.Task, err
 }
 
 func (s *TaskService) CancelTask(ctx context.Context, id string) (model.Task, error) {
-	task, err := s.GetTask(ctx, id)
-	if err != nil {
-		return model.Task{}, err
+	// Persist the terminal transition before waking the worker. Hold the run
+	// registry lock so a new retry cannot receive its predecessor's cancel.
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	current, err := s.GetTask(ctx, id)
+	if err != nil || current.Status == model.TaskStatusCanceled {
+		return current, err
 	}
-
-	if task.Status == model.TaskStatusCanceled {
-		return task, nil
-	}
-
-	switch task.Status {
+	downloadStatus, message := current.Download.Status, "task canceled by user"
+	switch current.Status {
 	case model.TaskStatusQueued:
-		return s.markTaskCanceled(task.ID, "queued", "task canceled by user")
+		downloadStatus = "queued"
 	case model.TaskStatusDownloading:
-		s.cancelTaskRun(task.ID)
-		return s.markTaskCanceled(task.ID, "removed", "task canceled by user")
-	case model.TaskStatusUploadPending:
-		return s.markTaskCanceled(task.ID, task.Download.Status, "task canceled by user")
+		downloadStatus = "removed"
 	case model.TaskStatusUploading, model.TaskStatusSaving:
-		s.cancelTaskRun(task.ID)
-		return s.markTaskCanceled(task.ID, task.Download.Status, "upload cancel requested; remote partial upload may remain")
-	case model.TaskStatusDownloadFailed, model.TaskStatusUploadFailed:
-		return s.markTaskCanceled(task.ID, task.Download.Status, "failed task canceled by user")
+		message = "upload cancel requested; remote partial upload may remain"
+	case model.TaskStatusUploadPending, model.TaskStatusDownloadFailed, model.TaskStatusUploadFailed:
 	default:
-		return model.Task{}, newTaskServiceError(http.StatusBadRequest, fmt.Sprintf("task status %q cannot be canceled", task.Status))
+		return model.Task{}, newTaskServiceError(http.StatusBadRequest, fmt.Sprintf("task status %q cannot be canceled", current.Status))
 	}
+	task, err := s.markTaskCanceled(current, downloadStatus, message)
+	if err == nil {
+		if handle := s.runCancel[task.ID]; handle != nil {
+			handle.cancel()
+		}
+	}
+	return task, err
 }
 
 func (s *TaskService) GetEmosAccess(_ context.Context) (client.EmosAccess, model.AppConfig, error) {
@@ -1467,9 +1520,12 @@ func (s *TaskService) appendTaskLog(taskID, level, message string) error {
 	})
 }
 
-func (s *TaskService) markTaskCanceled(taskID, downloadStatus, message string) (model.Task, error) {
+func (s *TaskService) markTaskCanceled(expected model.Task, downloadStatus, message string) (model.Task, error) {
 	now := time.Now()
-	task, err := s.store.UpdateTask(taskID, func(task *model.Task) error {
+	task, err := s.store.UpdateTask(expected.ID, func(task *model.Task) error {
+		if task.Status != expected.Status || task.RetryCount != expected.RetryCount {
+			return newTaskServiceError(http.StatusConflict, "task phase changed during cancellation")
+		}
 		task.Status = model.TaskStatusCanceled
 		task.Download.Status = downloadStatus
 		task.Download.Speed = 0
@@ -1507,6 +1563,7 @@ func newTaskFromScan(scan model.ScanSession, item model.ScanItem, storage, local
 	localPath := ""
 	downloadStatus := ""
 	downloadProgress := float64(0)
+	completedBytes := int64(0)
 	uploadStatus := "pending"
 
 	if isLocal {
@@ -1520,8 +1577,12 @@ func newTaskFromScan(scan model.ScanSession, item model.ScanItem, storage, local
 		localRoot := resolveLocalMediaRoot(localRootCfg, downloadDir)
 		cleanRel := filepath.Clean(strings.TrimPrefix(filepath.Clean(item.OpenListPath), "/"))
 		localPath = filepath.Join(localRoot, cleanRel)
+		if scan.BTHash != "" {
+			localPath = item.OpenListPath
+		}
 		downloadStatus = "complete"
 		downloadProgress = 100
+		completedBytes = item.FileSize
 		uploadStatus = "pending"
 	}
 
@@ -1530,14 +1591,16 @@ func newTaskFromScan(scan model.ScanSession, item model.ScanItem, storage, local
 		ScanSessionID: scan.ID,
 		ScanItemID:    item.ID,
 		Status:        status,
-		KeepLocalFile: keepLocalFile,
+		KeepLocalFile: keepLocalFile || sourceType == "bt",
 		RetryCount:    0,
 		Source: model.TaskSource{
-			Type:     sourceType,
-			Path:     item.OpenListPath,
-			RawURL:   item.RawURL,
-			FileName: item.FileName,
-			FileSize: item.FileSize,
+			Type:        sourceType,
+			Path:        item.OpenListPath,
+			RawURL:      item.RawURL,
+			FileName:    item.FileName,
+			FileSize:    item.FileSize,
+			BTHash:      scan.BTHash,
+			BTFileIndex: item.BTFileIndex,
 		},
 		Parsed: model.TaskParsed{
 			Season:    item.Parsed.Season,
@@ -1552,7 +1615,7 @@ func newTaskFromScan(scan model.ScanSession, item model.ScanItem, storage, local
 		},
 		Download: model.TaskDownload{
 			TotalBytes:     item.FileSize,
-			CompletedBytes: item.FileSize,
+			CompletedBytes: completedBytes,
 			LocalPath:      localPath,
 			Status:         downloadStatus,
 			Progress:       downloadProgress,
@@ -1598,7 +1661,7 @@ func findScanItem(scan model.ScanSession, itemID string) (model.ScanItem, bool) 
 }
 
 func buildDownloadFileName(task model.Task) string {
-	return task.ID + "__" + task.Source.FileName
+	return filepath.Base(task.ID) + "__" + filepath.Base(strings.ReplaceAll(task.Source.FileName, "\\", "/"))
 }
 
 func calculateProgress(completed, total int64) float64 {
@@ -1648,15 +1711,16 @@ func hasReusableLocalFile(task model.Task) (bool, int64) {
 	}
 
 	info, err := os.Stat(localPath)
-	if err != nil || info.IsDir() {
+	if err != nil || !info.Mode().IsRegular() {
 		return false, 0
 	}
 	if info.Size() <= 0 {
 		return false, 0
 	}
 
-	expectedSize := maxInt64(task.Source.FileSize, task.Download.TotalBytes)
-	if expectedSize > 0 && info.Size() < expectedSize {
+	// Only a previously verified download (or an explicitly local source)
+	// can skip network validation. A partial file may exceed the scan size.
+	if task.Download.Status != "complete" || task.Download.TotalBytes <= 0 || info.Size() != task.Download.TotalBytes {
 		return false, info.Size()
 	}
 

@@ -1,8 +1,10 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -97,86 +99,98 @@ func TestGetUploadTokenParsesFlexibleData(t *testing.T) {
 	}
 }
 
-func TestUploadFileSendsExpectedHeaders(t *testing.T) {
+func TestUploadFileWritesCompleteObject(t *testing.T) {
 	t.Parallel()
-
-	tests := []struct {
-		name        string
-		uploadType  string
-		statusCode  int
-		wantRanges  []string
-		wantNoRange bool
-	}{
-		{
-			name:       "onedrive",
-			uploadType: "onedrive",
-			statusCode: http.StatusAccepted,
-			wantRanges: []string{
-				"bytes 0-3/10",
-				"bytes 4-7/10",
-				"bytes 8-9/10",
-			},
-		},
-		{
-			name:        "r2",
-			uploadType:  "r2",
-			statusCode:  http.StatusNoContent,
-			wantNoRange: true,
-		},
+	payload := bytes.Repeat([]byte("ab"), oneDriveGranule+1)
+	path := filepath.Join(t.TempDir(), "video")
+	if err := os.WriteFile(path, payload, 0600); err != nil {
+		t.Fatal(err)
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+	for _, kind := range []string{"onedrive", "r2"} {
+		t.Run(kind, func(t *testing.T) {
+			var stored []byte
 			var calls int
-			var ranges []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls++
 				body, err := io.ReadAll(r.Body)
 				if err != nil {
-					t.Errorf("read upload body: %v", err)
+					t.Error(err)
+					return
 				}
-				if len(body) == 0 {
-					t.Errorf("upload body is empty")
+				if kind == "r2" {
+					if r.Header.Get("Content-Range") != "" {
+						t.Error("PutObject cannot take a range")
+					}
+					stored = body // each PUT replaces the object, as in S3
+					w.WriteHeader(http.StatusOK)
+					return
 				}
-				ranges = append(ranges, r.Header.Get("Content-Range"))
-				w.WriteHeader(tt.statusCode)
+				start := len(stored)
+				stored = append(stored, body...)
+				want := fmt.Sprintf("bytes %d-%d/%d", start, len(stored)-1, len(payload))
+				if got := r.Header.Get("Content-Range"); got != want {
+					t.Errorf("range %q, want %q", got, want)
+				}
+				if len(stored) < len(payload) {
+					if len(body) != oneDriveGranule {
+						t.Errorf("unaligned size %d", len(body))
+					}
+					w.WriteHeader(http.StatusAccepted)
+				} else {
+					w.WriteHeader(http.StatusCreated)
+				}
 			}))
 			defer server.Close()
-
-			filePath := filepath.Join(t.TempDir(), "demo.mkv")
-			if err := os.WriteFile(filePath, []byte("0123456789"), 0o644); err != nil {
-				t.Fatalf("write upload file: %v", err)
-			}
-
-			err := NewHTTPEmosClient().UploadFile(
-				context.Background(),
-				tt.uploadType,
-				server.URL,
-				filePath,
-				4,
-				0,
-				nil,
-			)
+			var offset, confirmed int64
+			if kind == "r2" {
+				offset = 4
+			} // a legacy partial PUT is not a resumable object
+			err := NewHTTPEmosClient().UploadFile(context.Background(), kind, server.URL, path, oneDriveGranule+17, offset, func(p EmosUploadProgress) error { confirmed = p.UploadedBytes; return nil })
 			if err != nil {
-				t.Fatalf("upload file: %v", err)
+				t.Fatal(err)
 			}
-			if calls != 3 {
-				t.Fatalf("expected 3 upload calls, got %d", calls)
+			wantCalls := 3
+			if kind == "r2" {
+				wantCalls = 1
 			}
-			if tt.wantNoRange {
-				for _, value := range ranges {
-					if value != "" {
-						t.Fatalf("expected no Content-Range, got %q", value)
-					}
-				}
-			} else {
-				for i, want := range tt.wantRanges {
-					if ranges[i] != want {
-						t.Fatalf("expected range %q, got %q", want, ranges[i])
-					}
-				}
+			if calls != wantCalls || !bytes.Equal(stored, payload) || confirmed != int64(len(payload)) {
+				t.Fatalf("calls=%d, stored=%d, confirmed=%d", calls, len(stored), confirmed)
 			}
 		})
+	}
+}
+
+func TestOneDriveRequiresFinalCommit(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusAccepted) }))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "video")
+	if err := os.WriteFile(path, []byte("video"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewHTTPEmosClient().UploadFile(context.Background(), "onedrive", server.URL, path, 1, 0, func(EmosUploadProgress) error { t.Error("incomplete object acknowledged"); return nil }); err == nil {
+		t.Fatal("expected incomplete upload error")
+	}
+}
+
+func TestUploadFileRejectsInvalidOffset(t *testing.T) {
+	t.Parallel()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "upload.bin")
+	if err := os.WriteFile(path, []byte("1234"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, offset := range []int64{-1, 5} {
+		if err := NewHTTPEmosClient().UploadFile(context.Background(), "onedrive", server.URL, path, 4, offset, nil); err == nil {
+			t.Fatalf("invalid resume offset %d was accepted", offset)
+		}
+	}
+	if requests.Load() != 0 {
+		t.Fatal("invalid resume offset reached the upstream")
 	}
 }
 

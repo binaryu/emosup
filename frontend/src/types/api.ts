@@ -64,6 +64,8 @@ export interface QBittorrentConfig {
   username: string
   password: string
   save_path: string
+  remote_root: string
+  local_root: string
 }
 
 export interface QBittorrentTorrent {
@@ -80,6 +82,8 @@ export interface QBittorrentTorrent {
   category: string
   added_on: number
   completion_on: number
+  tasks: Array<{ task_id: string; file_index: number; file_name: string; status: string; progress: number }>
+  scan_ids: string[]
   dlspeed: number
   upspeed: number
 }
@@ -160,6 +164,7 @@ export interface MatchCandidate {
 }
 
 export interface ScanItem {
+  bt_file_index?: number
   id: string
   scan_session_id: string
   file_name: string
@@ -181,6 +186,7 @@ export interface ScanItem {
 }
 
 export interface ScanSession {
+  bt_hash?: string
   id: string
   source: string
   path: string
@@ -212,6 +218,8 @@ export interface Task {
     is_special: boolean
   }
   source: {
+    bt_hash?: string
+    bt_file_index?: number
     type: string
     path: string
     raw_url: string

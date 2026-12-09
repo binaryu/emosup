@@ -23,6 +23,19 @@ func TestThroughputMeterSteadyRate(t *testing.T) {
 	}
 }
 
+func TestThroughputMeterBaselineAndNonAdvancingTime(t *testing.T) {
+	m := NewThroughputMeter()
+	now := time.Now()
+	m.Add(1000) // No timing information: never charge this to the next interval.
+	m.Sample(now)
+	m.Add(100)
+	m.Sample(now)
+	m.Sample(now.Add(-time.Second))
+	if got := m.Sample(now.Add(time.Second)); got != 100 {
+		t.Fatalf("lost current bytes or counted pre-baseline bytes: %v", got)
+	}
+}
+
 func TestThroughputMeterConcurrentAdds(t *testing.T) {
 	m := NewThroughputMeter()
 	now := time.Now()

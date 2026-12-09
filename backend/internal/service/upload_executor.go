@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"mime"
 	"os"
 	"path/filepath"
@@ -17,7 +16,6 @@ import (
 	"emosup/backend/internal/client"
 	"emosup/backend/internal/eventbus"
 	"emosup/backend/internal/model"
-	"emosup/backend/internal/utils"
 )
 
 var errTaskCanceled = errors.New("task canceled")
@@ -72,15 +70,24 @@ func (e *UploadExecutor) isStaleUploadAttempt(ctx context.Context, taskID string
 	return task.RetryCount != retryCount || task.Status != model.TaskStatusUploading
 }
 
-func (e *UploadExecutor) Execute(ctx context.Context, taskID string) error {
-	ctx, cancel := context.WithTimeout(ctx, 6*time.Hour)
+func (e *UploadExecutor) Execute(parent context.Context, taskID string) (result error) {
+	ctx, cancel := context.WithTimeout(parent, 6*time.Hour)
 	defer cancel()
 	unregister := e.taskService.RegisterTaskRun(taskID, cancel)
 	defer unregister()
+	defer func() {
+		if ctx.Err() == context.DeadlineExceeded && parent.Err() == nil {
+			_, markErr := e.taskService.MarkUploadFailedWithDetails(context.Background(), taskID, "upload", "upload_timeout", "upload execution timed out")
+			result = errors.Join(context.DeadlineExceeded, markErr)
+		}
+	}()
 
 	task, err := e.taskService.GetTask(ctx, taskID)
 	if err != nil {
 		return err
+	}
+	if task.Paused {
+		return nil
 	}
 
 	access, cfg, err := e.taskService.GetEmosAccess(ctx)
@@ -112,7 +119,7 @@ func (e *UploadExecutor) Execute(ctx context.Context, taskID string) error {
 		// For retried uploads with existing upload context, resume from where we left off
 		task, err = e.uploadFile(ctx, task, access, chunkSize, clampUploadPartConcurrency(parts))
 		if err != nil {
-			if errors.Is(err, errTaskCanceled) || e.isCanceledUpload(ctx, task.ID) {
+			if errors.Is(err, errTaskCanceled) || e.isCanceledUpload(ctx, taskID) {
 				return nil
 			}
 			return err
@@ -129,7 +136,7 @@ func (e *UploadExecutor) uploadFile(ctx context.Context, task model.Task, access
 	localPath := toContainerPath(strings.TrimSpace(task.Download.LocalPath))
 	if localPath == "" {
 		_, err := e.taskService.MarkUploadFailedWithDetails(ctx, task.ID, "upload", "local_file_missing", "local file path is empty")
-		return model.Task{}, err
+		return model.Task{}, firstNonNil(err, errors.New("local file path is empty"))
 	}
 
 	info, err := os.Stat(localPath)
@@ -142,13 +149,23 @@ func (e *UploadExecutor) uploadFile(ctx context.Context, task model.Task, access
 		return model.Task{}, firstNonNil(markErr, err)
 	}
 
+	if task.Source.Type == "local" && !pathInside(canonicalFilePath(NewLocalService(e.taskService.store).Root()), canonicalFilePath(localPath)) {
+		err := errors.New("local source no longer belongs to the configured media root")
+		_, markErr := e.taskService.MarkUploadFailedWithDetails(ctx, task.ID, "upload", "local_file_changed", err.Error())
+		return model.Task{}, firstNonNil(markErr, err)
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || (task.Download.TotalBytes > 0 && info.Size() != task.Download.TotalBytes) ||
+		(task.Source.BTHash != "" && canonicalFilePath(localPath) != localPath) {
+		err := errors.New("local upload source has changed; restore the verified file or rescan")
+		_, markErr := e.taskService.MarkUploadFailedWithDetails(ctx, task.ID, "upload", "local_file_changed", err.Error())
+		return model.Task{}, firstNonNil(markErr, err)
+	}
+	task, err = e.taskService.PrepareTaskUpload(ctx, task.ID, info.Size())
+	if err != nil {
+		return model.Task{}, err
+	}
 	resuming := hasResumableUploadContext(task)
 	if !resuming {
-		task, err = e.taskService.PrepareTaskUpload(ctx, task.ID, info.Size())
-		if err != nil {
-			return model.Task{}, err
-		}
-
 		tokenResult, tokenErr := e.emosClient.GetUploadToken(ctx, access, client.EmosUploadTokenRequest{
 			ResourceType: "video",
 			FileType:     detectUploadMimeType(localPath),
@@ -168,12 +185,6 @@ func (e *UploadExecutor) uploadFile(ctx context.Context, task model.Task, access
 		if err != nil {
 			return model.Task{}, err
 		}
-	} else {
-		// Resume: just update total bytes and set status
-		task, err = e.taskService.PrepareTaskUpload(ctx, task.ID, info.Size())
-		if err != nil {
-			return model.Task{}, err
-		}
 	}
 
 	uploadType := strings.ToLower(strings.TrimSpace(task.Upload.UploadType))
@@ -185,45 +196,27 @@ func (e *UploadExecutor) uploadFile(ctx context.Context, task model.Task, access
 		// Resume from existing progress if we have upload context and bytes already sent
 		effectiveUploadURL := task.Upload.UploadURL
 		offset := task.Upload.UploadedBytes
+		if uploadType == "r2" {
+			offset = 0
+		}
 		if offset > 0 && offset < info.Size() {
 			log.Printf("upload resuming: task=%s from byte %d/%d", task.ID, offset, info.Size())
 		}
 
-		lastSSE := time.Time{}
-		var lastMetered int64
-		err = e.emosClient.UploadFile(ctx, uploadType, effectiveUploadURL, localPath, chunkSize, offset, func(progress client.EmosUploadProgress) error {
-			if canceled, cancelErr := e.taskService.IsTaskCanceled(ctx, task.ID); cancelErr != nil {
-				return cancelErr
-			} else if canceled {
-				return errTaskCanceled
-			}
-
-			if e.tuner != nil && progress.UploadedBytes > lastMetered {
-				e.tuner.RecordUploadBytes(progress.UploadedBytes - lastMetered)
-				lastMetered = progress.UploadedBytes
-			}
-
-			updated, syncErr := e.taskService.SyncUploadProgress(ctx, task.ID, progress)
-			if syncErr != nil {
-				return syncErr
-			}
-
-			e.emitUploadEvent(updated, &lastSSE, progress.TotalBytes > 0 && progress.UploadedBytes >= progress.TotalBytes)
-			return nil
-		})
+		err = e.uploadSequential(ctx, task, uploadType, effectiveUploadURL, localPath, chunkSize, info.Size(), offset)
 		if err != nil {
-			if errors.Is(err, errTaskCanceled) || e.isCanceledUpload(ctx, task.ID) {
+			if errors.Is(err, errTaskCanceled) || e.isCanceledUpload(ctx, task.ID) || e.isStaleUploadAttempt(ctx, task.ID, task.RetryCount) {
 				return task, errTaskCanceled
 			}
-			_, markErr := e.taskService.MarkUploadFailedWithDetails(ctx, task.ID, "upload", "upload_put_failed", "upload put failed: "+err.Error())
+			_, markErr := e.taskService.MarkUploadFailedWithDetails(ctx, task.ID, "upload", uploadFailureCode(err, "upload_put_failed"), "upload put failed: "+err.Error())
 			return model.Task{}, firstNonNil(markErr, err)
 		}
 	case "multipart":
 		if err := e.uploadMultipart(ctx, task, access, chunkSize, info.Size(), localPath, maxWorkers, task.RetryCount, resuming); err != nil {
-			if errors.Is(err, errTaskCanceled) || e.isCanceledUpload(ctx, task.ID) {
+			if errors.Is(err, errTaskCanceled) || e.isCanceledUpload(ctx, task.ID) || e.isStaleUploadAttempt(ctx, task.ID, task.RetryCount) {
 				return task, errTaskCanceled
 			}
-			_, markErr := e.taskService.MarkUploadFailedWithDetails(ctx, task.ID, "upload", "multipart_upload_failed", "multipart upload failed: "+err.Error())
+			_, markErr := e.taskService.MarkUploadFailedWithDetails(ctx, task.ID, "upload", uploadFailureCode(err, "multipart_upload_failed"), "multipart upload failed: "+err.Error())
 			return model.Task{}, firstNonNil(markErr, err)
 		}
 	default:
@@ -236,6 +229,29 @@ func (e *UploadExecutor) uploadFile(ctx context.Context, task model.Task, access
 		return model.Task{}, err
 	}
 	return task, nil
+}
+
+func uploadFailureCode(err error, fallback string) string {
+	if errors.Is(err, client.ErrUploadSessionExpired) {
+		return "upload_session_expired"
+	}
+	return fallback
+}
+
+func (e *UploadExecutor) uploadSequential(ctx context.Context, task model.Task, uploadType, uploadURL, localPath string, chunkSize, fileSize, offset int64) error {
+	progress, err := e.startUploadProgress(ctx, task, fileSize, offset)
+	if err != nil {
+		return err
+	}
+	defer progress.close()
+	err = e.emosClient.UploadFile(progress.ctx, uploadType, uploadURL, localPath, chunkSize, offset, func(ack client.EmosUploadProgress) error {
+		if ack.TotalBytes != fileSize {
+			return fmt.Errorf("upload acknowledgement total %d differs from file size %d", ack.TotalBytes, fileSize)
+		}
+		// Both protocols use the same clocked estimator, not a chunk-local speed.
+		return progress.acknowledge(ack.UploadedBytes, nil)
+	}, progress.recordSent)
+	return progress.stop(err)
 }
 
 func (e *UploadExecutor) uploadMultipart(ctx context.Context, task model.Task, access client.EmosAccess, configuredChunkSize, fileSize int64, localPath string, maxWorkers int, retryCount int, resuming bool) error {
@@ -300,6 +316,9 @@ func (e *UploadExecutor) uploadMultipart(ctx context.Context, task model.Task, a
 
 	jobs := make([]int, 0, len(presigns))
 	for idx, presign := range presigns {
+		if presign.Number != idx+1 {
+			return errors.New("multipart presign numbers must be unique and consecutive")
+		}
 		startByte := int64(presign.Number-1) * chunkSize
 		if startByte >= fileSize {
 			return errors.New("multipart presign is outside local file range")
@@ -318,6 +337,13 @@ func (e *UploadExecutor) uploadMultipart(ctx context.Context, task model.Task, a
 		}
 	}
 
+	progress, err := e.startUploadProgress(ctx, task, fileSize, completedBytes)
+	if err != nil {
+		return err
+	}
+	defer progress.close()
+	var firstErr error
+
 	if len(jobs) > 0 {
 		workerCount := clampUploadPartConcurrency(maxWorkers)
 		if workerCount > len(jobs) {
@@ -330,69 +356,11 @@ func (e *UploadExecutor) uploadMultipart(ctx context.Context, task model.Task, a
 		}
 		close(pending)
 
-		workerCtx, stopWorkers := context.WithCancel(ctx)
+		workerCtx, stopWorkers := context.WithCancel(progress.ctx)
 		defer stopWorkers()
 
-		lastSSE := time.Time{}
 		var wg sync.WaitGroup
 		var stateMu sync.Mutex
-		var eventMu sync.Mutex
-		var firstErr error
-		speedTracker := utils.NewSpeedTracker()
-		speedTracker.Sample(completedBytes, time.Now())
-
-		// Speed and progress are driven ONLY by completed parts (server
-		// confirmation). A reader-based progress callback would be wrong:
-		// Go's HTTP transport pre-buffers request bodies in memory, so body
-		// reads happen at local-disk speed, not network speed — that's what
-		// made the panel show 400MB/s on a 10MB/s line.
-		//
-		// A 1s ticker samples completedBytes over wall-clock windows for the
-		// real aggregate rate; windows without any completion hold/decay the
-		// last speed instead of dropping to zero mid-part.
-		stopTicker := make(chan struct{})
-		defer close(stopTicker)
-		var lastSampledBytes = completedBytes
-		var idleSeconds int
-		go func() {
-			ticker := time.NewTicker(time.Second)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-stopTicker:
-					return
-				case now := <-ticker.C:
-					stateMu.Lock()
-					cb := completedBytes
-					stateMu.Unlock()
-
-					speed := int64(0)
-					if cb > lastSampledBytes {
-						speed = speedTracker.Sample(cb, now)
-						lastSampledBytes = cb
-						idleSeconds = 0
-					} else {
-						idleSeconds++
-						last := speedTracker.Speed()
-						speed = int64(float64(last) * math.Pow(0.9, float64(idleSeconds)))
-					}
-
-					eventMu.Lock()
-					if now.Sub(lastSSE) >= time.Second {
-						lastSSE = now
-						e.eventBus.Publish(eventbus.TaskEvent{
-							TaskID:  task.ID,
-							Status:  "uploading",
-							UlProg:  calculateProgress(cb, fileSize),
-							UlSpeed: speed,
-							UlDone:  cb,
-							UlTotal: fileSize,
-						})
-					}
-					eventMu.Unlock()
-				}
-			}
-		}()
 
 		recordWorkerError := func(workerErr error) {
 			stateMu.Lock()
@@ -427,10 +395,10 @@ func (e *UploadExecutor) uploadMultipart(ctx context.Context, task model.Task, a
 					return
 				}
 
-				etag, uploadErr := e.emosClient.UploadMultipartPart(workerCtx, client.EmosMultipartPart{
+				etag, uploadErr := e.emosClient.UploadMultipartPartWithProgress(workerCtx, client.EmosMultipartPart{
 					Number:    presign.Number,
 					UploadURL: presign.UploadURL,
-				}, localPath, startByte, partSize)
+				}, localPath, startByte, partSize, progress.recordSent)
 				if uploadErr != nil {
 					if workerCtx.Err() != nil || e.isStaleUploadAttempt(workerCtx, task.ID, retryCount) {
 						recordWorkerError(errTaskCanceled)
@@ -445,25 +413,10 @@ func (e *UploadExecutor) uploadMultipart(ctx context.Context, task model.Task, a
 					UploadURL: presign.UploadURL,
 					ETag:      etag,
 				}
-				stateMu.Lock()
-				uploaded[presign.Number] = part
-				completedBytes += partSize
-				currentBytes := completedBytes
-				speed := speedTracker.Speed()
-				stateMu.Unlock()
-
-				if e.tuner != nil {
-					e.tuner.RecordUploadBytes(partSize)
-				}
-
 				if workerCtx.Err() != nil {
 					return
 				}
-				updated, syncErr := e.taskService.RecordMultipartPart(ctx, task.ID, retryCount, part, client.EmosUploadProgress{
-					UploadedBytes: currentBytes,
-					TotalBytes:    fileSize,
-					Speed:         speed,
-				})
+				syncErr := progress.acknowledge(partSize, &part)
 				if syncErr != nil {
 					if workerCtx.Err() != nil || e.isStaleUploadAttempt(workerCtx, task.ID, retryCount) {
 						recordWorkerError(errTaskCanceled)
@@ -473,9 +426,9 @@ func (e *UploadExecutor) uploadMultipart(ctx context.Context, task model.Task, a
 					return
 				}
 
-				eventMu.Lock()
-				e.emitUploadEvent(updated, &lastSSE, currentBytes >= fileSize)
-				eventMu.Unlock()
+				stateMu.Lock()
+				uploaded[presign.Number] = part
+				stateMu.Unlock()
 			}
 		}
 
@@ -484,12 +437,9 @@ func (e *UploadExecutor) uploadMultipart(ctx context.Context, task model.Task, a
 			go worker()
 		}
 		wg.Wait()
-		if firstErr != nil {
-			return firstErr
-		}
 	}
-	if ctx.Err() != nil {
-		return errTaskCanceled
+	if err := progress.stop(firstErr); err != nil {
+		return err
 	}
 
 	parts := make([]client.EmosMultipartPart, 0, len(presigns))
@@ -598,24 +548,6 @@ func partSizeForMultipartPresign(number int, chunkSize, fileSize int64) int64 {
 	return chunkSize
 }
 
-func (e *UploadExecutor) emitUploadEvent(task model.Task, lastSSE *time.Time, done bool) {
-	if e.eventBus == nil {
-		return
-	}
-	now := time.Now()
-	if done || now.Sub(*lastSSE) >= time.Second {
-		*lastSSE = now
-		e.eventBus.Publish(eventbus.TaskEvent{
-			TaskID:  task.ID,
-			Status:  "uploading",
-			UlProg:  task.Upload.Progress,
-			UlSpeed: task.Upload.Speed,
-			UlDone:  task.Upload.UploadedBytes,
-			UlTotal: task.Upload.TotalBytes,
-		})
-	}
-}
-
 func (e *UploadExecutor) saveWithRetry(ctx context.Context, task model.Task, access client.EmosAccess, interval time.Duration, maxAttempts int) error {
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if canceled, err := e.taskService.IsTaskCanceled(ctx, task.ID); err != nil {
@@ -630,19 +562,14 @@ func (e *UploadExecutor) saveWithRetry(ctx context.Context, task model.Task, acc
 			FileID:   task.Upload.FileID,
 		})
 		if err == nil {
-			// Delete local file after successful upload to save disk space,
-			// unless the task keeps it (BT/PT seeding).
-			if !task.KeepLocalFile {
-				if localPath := strings.TrimSpace(task.Download.LocalPath); localPath != "" {
-					if rmErr := os.Remove(localPath); rmErr != nil {
-						log.Printf("failed to remove local file after upload: %s err=%v", localPath, rmErr)
-					} else {
-						log.Printf("local file removed after upload: %s", localPath)
-					}
-				}
+			completed, completeErr := e.taskService.MarkUploadCompleted(ctx, task.ID, result.MediaID)
+			if completeErr != nil {
+				return completeErr
 			}
-			_, completeErr := e.taskService.MarkUploadCompleted(ctx, task.ID, result.MediaID)
-			return completeErr
+			// Only clean up after recording success, using the same BT/shared
+			// file retention policy as task deletion.
+			e.taskService.removeTaskDownloadedFiles(completed)
+			return nil
 		}
 
 		message := strings.TrimSpace(err.Error())

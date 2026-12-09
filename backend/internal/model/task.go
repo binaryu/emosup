@@ -37,11 +37,13 @@ type Task struct {
 }
 
 type TaskSource struct {
-	Type     string `json:"type"`
-	Path     string `json:"path"`
-	RawURL   string `json:"raw_url"`
-	FileName string `json:"file_name"`
-	FileSize int64  `json:"file_size"`
+	BTHash      string `json:"bt_hash,omitempty"`
+	BTFileIndex *int   `json:"bt_file_index,omitempty"`
+	Type        string `json:"type"`
+	Path        string `json:"path"`
+	RawURL      string `json:"raw_url"`
+	FileName    string `json:"file_name"`
+	FileSize    int64  `json:"file_size"`
 }
 
 type TaskParsed struct {

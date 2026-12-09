@@ -80,6 +80,9 @@ func NewTuner(store *store.FileStore) *Tuner {
 }
 
 func (t *Tuner) Run(ctx context.Context) {
+	now := time.Now()
+	t.dlMeter.Sample(now)
+	t.ulMeter.Sample(now)
 	ticker := time.NewTicker(tuneInterval)
 	defer ticker.Stop()
 	for {

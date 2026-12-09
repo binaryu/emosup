@@ -130,7 +130,7 @@ func (s *AuthService) ParseToken(_ context.Context, tokenString string) (*AuthCl
 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 		}
 		return []byte(cfg.Auth.JWTSecret), nil
-	})
+	}, jwt.WithIssuer(jwtIssuer), jwt.WithExpirationRequired())
 	if err != nil || !token.Valid {
 		return nil, newAuthServiceError(http.StatusUnauthorized, "invalid or expired token")
 	}
@@ -138,7 +138,7 @@ func (s *AuthService) ParseToken(_ context.Context, tokenString string) (*AuthCl
 	if claims.Username == "" {
 		claims.Username = claims.Subject
 	}
-	if claims.Username == "" {
+	if claims.Username == "" || claims.Username != cfg.Auth.Username {
 		return nil, newAuthServiceError(http.StatusUnauthorized, "invalid token claims")
 	}
 
@@ -242,7 +242,7 @@ func MergeAuthOnSave(existing, incoming model.AppConfig) (model.AppConfig, error
 	if strings.TrimSpace(result.Auth.JWTSecret) == "" {
 		result.Auth.JWTSecret = existing.Auth.JWTSecret
 	}
-	if strings.TrimSpace(result.Auth.JWTSecret) == "" {
+	if strings.TrimSpace(result.Auth.JWTSecret) == "" || result.Auth.Username != existing.Auth.Username || result.Auth.Password != existing.Auth.Password {
 		secret, err := generateJWTSecret()
 		if err != nil {
 			return model.AppConfig{}, err

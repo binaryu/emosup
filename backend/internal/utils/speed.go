@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"math"
 	"sync"
 	"time"
 )
@@ -20,9 +21,8 @@ func NewSpeedTracker() *SpeedTracker {
 	return &SpeedTracker{}
 }
 
-// Sample records a cumulative byte count at time now and returns the smoothed
-// speed in bytes/second. Gaps longer than gapReset treat the sample as a fresh
-// baseline (e.g. after a stall or resume), keeping the EMA from going stale.
+// Sample records cumulative bytes over the full elapsed interval. A long
+// interval replaces stale smoothing, but never discards acknowledged bytes.
 const gapReset = 5 * time.Second
 
 func (t *SpeedTracker) Sample(bytes int64, now time.Time) int64 {
@@ -48,17 +48,8 @@ func (t *SpeedTracker) Sample(bytes int64, now time.Time) int64 {
 		delta = 0
 	}
 
-	if dt > gapReset {
-		// Long gap: treat as fresh baseline to avoid a tiny delta being
-		// divided by a huge interval. Keep the last speed to avoid a hard
-		// drop to zero on the very next sample.
-		t.lastTime = now
-		t.lastBytes = bytes
-		return t.lastSpeed
-	}
-
 	instant := int64(float64(delta) / dt.Seconds())
-	if t.ema == 0 {
+	if t.ema == 0 || dt > gapReset {
 		t.ema = instant
 	} else {
 		// alpha 0.3 → ~4s effective window at 1s samples.
@@ -72,6 +63,22 @@ func (t *SpeedTracker) Sample(bytes int64, now time.Time) int64 {
 	t.lastTime = now
 	t.lastBytes = bytes
 	return t.ema
+}
+
+// SpeedAt decays a stale estimate without advancing the byte/time baseline.
+// Upload acknowledgements arrive in chunks: idle ticks must not shorten the
+// interval used when the next acknowledgement finally arrives.
+func (t *SpeedTracker) SpeedAt(now time.Time) int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	idle := now.Sub(t.lastTime)
+	if t.lastTime.IsZero() || idle >= 30*time.Second {
+		return 0
+	}
+	if idle <= 0 {
+		return t.lastSpeed
+	}
+	return int64(float64(t.lastSpeed) * math.Pow(0.7, idle.Seconds()))
 }
 
 // Speed returns the last computed speed without recording a sample.

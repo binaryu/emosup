@@ -13,38 +13,29 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"emosup/backend/internal/client"
 	"emosup/backend/internal/eventbus"
 	"emosup/backend/internal/model"
-	"emosup/backend/internal/utils"
 )
-
-var (
-	// Optional legacy: map host paths stored in old configs into the container.
-	// Set EMOSUP_DOWNLOADS_HOST only if config.json still contains host absolute paths.
-	downloadHostPath      string
-	downloadContainerPath string
-)
-
-func initDownloadPaths() {
-	// Optional: only needed when config still stores host absolute paths from outside Docker.
-	downloadContainerPath = strings.TrimSpace(os.Getenv("EMOSUP_DOWNLOADS_DIR"))
-	downloadHostPath = strings.TrimSpace(os.Getenv("EMOSUP_DOWNLOADS_HOST"))
-}
 
 // toContainerPath rewrites legacy host download paths to the in-container path.
 // Modern configs already store container paths, so this is a no-op.
 func toContainerPath(path string) string {
-	if downloadHostPath == "" || downloadContainerPath == "" || downloadHostPath == downloadContainerPath {
+	// Read process configuration without constructor-written shared state.
+	host := strings.TrimSpace(os.Getenv("EMOSUP_DOWNLOADS_HOST"))
+	container := strings.TrimSpace(os.Getenv("EMOSUP_DOWNLOADS_DIR"))
+	if path == "" || host == "" || container == "" || host == container {
 		return path
 	}
-	if strings.HasPrefix(path, downloadHostPath) {
-		return downloadContainerPath + strings.TrimPrefix(path, downloadHostPath)
+	rel, err := filepath.Rel(host, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return path
 	}
-	return path
+	return filepath.Join(container, rel)
 }
 
 type DownloadExecutor struct {
@@ -55,7 +46,6 @@ type DownloadExecutor struct {
 }
 
 func NewDownloadExecutor(taskService *TaskService, openListClient client.OpenListClient, eventBus *eventbus.Bus, tuner *Tuner) *DownloadExecutor {
-	initDownloadPaths()
 	return &DownloadExecutor{
 		taskService:    taskService,
 		openListClient: openListClient,
@@ -112,34 +102,9 @@ func summarizeURL(rawURL string) string {
 	return parsed.Scheme + "://" + parsed.Host + path
 }
 
-func isOpenListDownloadTarget(rawURL, baseURL string) bool {
-	parsed, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	if !parsed.IsAbs() {
-		return true
-	}
-	base, err := url.Parse(baseURL)
-	if err != nil || base.Host == "" {
-		return false
-	}
-	return strings.EqualFold(parsed.Host, base.Host)
-}
-
-func applyDownloadHeaders(req *http.Request, rawURL string, access client.OpenListAccess, cfg model.AppConfig) bool {
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-	req.Header.Set("Accept", "*/*")
-
-	if !isOpenListDownloadTarget(rawURL, cfg.OpenList.BaseURL) {
-		return false
-	}
-
-	req.Header.Set("Referer", strings.TrimRight(cfg.OpenList.BaseURL, "/")+"/")
-	if access.Token != "" {
-		req.Header.Set("Authorization", access.Token)
-	}
-	return true
+func applyDownloadHeaders(req *http.Request, _ string, access client.OpenListAccess, cfg model.AppConfig) bool {
+	access.BaseURL = cfg.OpenList.BaseURL
+	return client.ApplyOpenListDownloadHeaders(req, access)
 }
 
 func (e *DownloadExecutor) taskLog(ctx context.Context, taskID, level, message string) {
@@ -180,15 +145,15 @@ func (e *DownloadExecutor) RecoverTask(ctx context.Context, task model.Task) (bo
 			})
 			return false, err
 		}
-		// Incomplete — re-queue so scheduler restarts direct download.
-		_, err := e.taskService.MarkDownloadFailedWithDetails(ctx, task.ID, "recovery", "download_interrupted", "direct download interrupted during recovery; retry to restart")
-		if _, retryErr := e.taskService.RetryTask(ctx, task.ID); retryErr == nil {
-			log.Printf("recovery re-queued direct-download task: %s", task.ID)
-			return true, nil
-		} else {
-			log.Printf("recovery failed to re-queue task %s: %v", task.ID, retryErr)
+		// Incomplete — re-queue and validate the local prefix with HTTP Range.
+		if _, err := e.taskService.MarkDownloadFailedWithDetails(ctx, task.ID, "recovery", "download_interrupted", "direct download interrupted during recovery; retry to restart"); err != nil {
+			return false, err
 		}
-		return false, err
+		if _, err := e.taskService.RetryTask(ctx, task.ID); err != nil {
+			return false, err
+		}
+		log.Printf("recovery re-queued direct-download task: %s", task.ID)
+		return true, nil
 	case model.TaskStatusDownloadCompleted:
 		_, err := e.taskService.RecoverCompletedDownload(ctx, task.ID)
 		return false, err
@@ -344,7 +309,8 @@ func (e *DownloadExecutor) downloadWithResume(ctx context.Context, task model.Ta
 }
 
 var downloadHTTPClient = &http.Client{
-	Timeout: 0,
+	CheckRedirect: client.DownloadRedirect,
+	Timeout:       0,
 	Transport: &http.Transport{
 		MaxIdleConns:          10,
 		IdleConnTimeout:       90 * time.Second,
@@ -361,7 +327,7 @@ var downloadHTTPClient = &http.Client{
 // Only after the segment exhausts its attempts does the executor fall back to
 // single-thread resume.
 const (
-	segmentMaxAttempts = 3
+	segmentMaxAttempts  = 3
 	segmentRetryBackoff = 2 * time.Second
 )
 
@@ -387,10 +353,21 @@ func (e *DownloadExecutor) downloadOnce(ctx context.Context, task model.Task, ac
 }
 
 func (e *DownloadExecutor) downloadSingle(ctx context.Context, task model.Task, access client.OpenListAccess, cfg model.AppConfig, rawURL, localPath string) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	// Check for partial file for resume
 	var offset int64
-	if info, err := os.Stat(localPath); err == nil && info.Size() > 0 {
-		offset = info.Size()
+	var validator string
+	if info, err := os.Lstat(localPath); err == nil && !info.Mode().IsRegular() {
+		return errors.New("download destination is not a regular file")
+	} else if err == nil && info.Size() > 0 {
+		validator, err = e.taskService.store.DownloadETag(ctx, task.ID)
+		if err != nil {
+			return err
+		}
+		if validator != "" {
+			offset = info.Size()
+		}
 		log.Printf("[download] resume: task=%s offset=%d", task.ID, offset)
 		e.taskLog(ctx, task.ID, "info", fmt.Sprintf("resume download from %s", formatBytes(offset)))
 	}
@@ -407,24 +384,26 @@ func (e *DownloadExecutor) downloadSingle(ctx context.Context, task model.Task, 
 	log.Printf("[download] GET request prepared: task=%s upstream=%s openlist_auth=%t range=%t", task.ID, summarizeURL(rawURL), usedOpenListAuth, offset > 0)
 	if offset > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		req.Header.Set("If-Range", validator)
 	}
 
 	resp, err := downloadHTTPClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("request failed: %w", err)
+		return fmt.Errorf("request failed: %w", client.TransferError(err))
 	}
 	// If the source shrank, the saved offset will never be satisfiable.
 	// Keep the old file intact until the upstream accepts a full GET.
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && offset > 0 {
 		raw := resp.Header.Get("Content-Range")
 		size, parseErr := strconv.ParseInt(strings.TrimPrefix(raw, "bytes */"), 10, 64)
-		if parseErr == nil && raw == fmt.Sprintf("bytes */%d", size) && size >= 0 && size < offset {
+		if parseErr == nil && raw == fmt.Sprintf("bytes */%d", size) && size >= 0 && (size < offset || (size == offset && strongETag(resp) != validator)) {
 			resp.Body.Close()
 			req = req.Clone(ctx)
 			req.Header.Del("Range")
+			req.Header.Del("If-Range")
 			resp, err = downloadHTTPClient.Do(req)
 			if err != nil {
-				return fmt.Errorf("restart download: %w", err)
+				return fmt.Errorf("restart download: %w", client.TransferError(err))
 			}
 			if resp.StatusCode != http.StatusOK {
 				resp.Body.Close()
@@ -436,18 +415,41 @@ func (e *DownloadExecutor) downloadSingle(ctx context.Context, task model.Task, 
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-		if offset > 0 && resp.Header.Get("Content-Range") == fmt.Sprintf("bytes */%d", offset) {
+		start, end, total, rangeErr := parseContentRange(resp.Header.Get("Content-Range"))
+		// A scan size is only an estimate. Reuse a full local file only
+		// after the upstream confirms that the resume offset is its EOF.
+		if rangeErr == nil && start == -1 && end == -1 && offset > 0 && offset == total && validator != "" && strongETag(resp) == validator {
 			_, err := e.taskService.MarkDownloadCompleted(ctx, task.ID, client.DownloadStatus{
-				Status: "complete", TotalLength: offset, CompletedLength: offset, Files: []client.DownloadFile{{Path: localPath}},
+				Status: "complete", TotalLength: total, CompletedLength: offset,
+				Files: []client.DownloadFile{{Path: localPath}},
 			})
 			return err
 		}
-		message := fmt.Sprintf("upstream returned 416 range not satisfiable; offset=%d expected=%d body=%q", offset, task.Source.FileSize, responseSnippet(resp.Body, 512))
-		return errors.New(message)
+		return fmt.Errorf("upstream returned 416; local size=%d Content-Range=%q", offset, resp.Header.Get("Content-Range"))
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		message := fmt.Sprintf("GET upstream %s returned %d %s; content_type=%q content_length=%d body=%q", summarizeURL(rawURL), resp.StatusCode, resp.Status, resp.Header.Get("Content-Type"), resp.ContentLength, responseSnippet(resp.Body, 1024))
 		return errors.New(message)
+	}
+
+	// Validate a partial response before appending anything to the file.
+	// Unknown length stays unknown (0) until a clean EOF, never done/done.
+	totalBytes := int64(0)
+	if resp.StatusCode == http.StatusPartialContent {
+		if offset == 0 || strongETag(resp) != validator {
+			if err := e.taskService.store.SetDownloadETag(ctx, task, ""); err != nil {
+				return err
+			}
+			return errors.New("partial response has no matching representation validator")
+		}
+		start, end, total, rangeErr := parseContentRange(resp.Header.Get("Content-Range"))
+		if rangeErr != nil || start != offset || end != total-1 ||
+			(resp.ContentLength >= 0 && resp.ContentLength != total-offset) {
+			return fmt.Errorf("invalid resume response: offset=%d Content-Range=%q Content-Length=%d", offset, resp.Header.Get("Content-Range"), resp.ContentLength)
+		}
+		totalBytes = total
+	} else if resp.ContentLength >= 0 {
+		totalBytes = resp.ContentLength
 	}
 
 	// If server doesn't support Range, start over.
@@ -466,68 +468,16 @@ func (e *DownloadExecutor) downloadSingle(ctx context.Context, task model.Task, 
 		return fmt.Errorf("open local file %s: %w", localPath, err)
 	}
 	defer file.Close()
-
-	totalBytes := resp.ContentLength + offset
-	if totalBytes < offset {
-		totalBytes = task.Source.FileSize
+	if offset == 0 {
+		if err := e.taskService.store.SetDownloadETag(ctx, task, strongETag(resp)); err != nil {
+			return err
+		}
 	}
-	var doneBytes int64 = offset
+
+	var received atomic.Int64
+	stop := e.startDownloadProgress(ctx, task, totalBytes, func() (int64, int64) { n := received.Load(); return offset + n, n }, cancel)
+	defer stop()
 	buf := make([]byte, 1024*1024)
-	startTime := time.Now()
-	lastSSE := time.Time{}
-	lastPersist := time.Time{}
-	var lastMetered int64 = offset
-	speedTracker := utils.NewSpeedTracker()
-	speedTracker.Sample(doneBytes, startTime)
-
-	publishDownloadProgress := func(force bool) {
-		now := time.Now()
-		done := doneBytes >= totalBytes && totalBytes > 0
-		shouldSSE := force || done || now.Sub(lastSSE) >= time.Second
-		shouldPersist := force || done || now.Sub(lastPersist) >= 3*time.Second
-		if !shouldSSE && !shouldPersist {
-			return
-		}
-
-		// The recorded total may understate the real file (stale scan size,
-		// missing Content-Length). Once done passes it, report the truth so
-		// the progress bar never shows done > total.
-		displayTotal := totalBytes
-		if doneBytes > displayTotal {
-			displayTotal = doneBytes
-		}
-		progress := float64(0)
-		speed := speedTracker.Sample(doneBytes, now)
-		if displayTotal > 0 {
-			progress = float64(doneBytes) * 100 / float64(displayTotal)
-		}
-
-		if shouldPersist {
-			lastPersist = now
-			log.Printf("[download] progress: task=%s %.1f%% %s/%s %s/s",
-				task.ID, progress, formatBytes(doneBytes), formatBytes(displayTotal), formatBytes(speed))
-			if _, syncErr := e.taskService.SyncDownloadStatus(ctx, task.ID, client.DownloadStatus{
-				Status:          "active",
-				TotalLength:     displayTotal,
-				CompletedLength: doneBytes,
-				DownloadSpeed:   speed,
-			}); syncErr != nil {
-				return
-			}
-		}
-
-		if shouldSSE && e.eventBus != nil {
-			lastSSE = now
-			e.eventBus.Publish(eventbus.TaskEvent{
-				TaskID: task.ID, Status: "downloading",
-				DlProg: progress, DlSpeed: speed, DlDone: doneBytes, DlTotal: displayTotal,
-			})
-		}
-		if shouldSSE && e.tuner != nil && doneBytes > lastMetered {
-			e.tuner.RecordDownloadBytes(doneBytes - lastMetered)
-			lastMetered = doneBytes
-		}
-	}
 
 	for {
 		select {
@@ -538,14 +488,18 @@ func (e *DownloadExecutor) downloadSingle(ctx context.Context, task model.Task, 
 
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
+			if totalBytes > 0 && int64(n) > totalBytes-offset-received.Load() {
+				return errors.New("response body exceeded expected download size")
+			}
 			if _, writeErr := file.Write(buf[:n]); writeErr != nil {
 				return fmt.Errorf("write local file %s: %w", localPath, writeErr)
 			}
-			doneBytes += int64(n)
-			publishDownloadProgress(false)
+			received.Add(int64(n))
 		}
 		if readErr == io.EOF {
-			publishDownloadProgress(true)
+			if err := stop(); err != nil {
+				return err
+			}
 			break
 		}
 		if readErr != nil {
@@ -558,11 +512,14 @@ func (e *DownloadExecutor) downloadSingle(ctx context.Context, task model.Task, 
 	if err != nil {
 		return fmt.Errorf("stat downloaded file %s: %w", localPath, err)
 	}
-	if totalBytes > 0 && info.Size() < totalBytes {
-		return fmt.Errorf("downloaded file smaller than expected: expected=%s got=%s", formatBytes(totalBytes), formatBytes(info.Size()))
+	if totalBytes > 0 && info.Size() != totalBytes {
+		return fmt.Errorf("downloaded file size mismatch: expected=%s got=%s", formatBytes(totalBytes), formatBytes(info.Size()))
 	}
-	if task.Source.FileSize > 0 && info.Size() < task.Source.FileSize {
-		return fmt.Errorf("downloaded file smaller than expected: expected=%s got=%s", formatBytes(task.Source.FileSize), formatBytes(info.Size()))
+	if err := file.Sync(); err != nil {
+		return fmt.Errorf("sync downloaded file %s: %w", localPath, err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close downloaded file %s: %w", localPath, err)
 	}
 
 	log.Printf("[download] complete: task=%s size=%s", task.ID, formatBytes(info.Size()))
@@ -576,13 +533,13 @@ func (e *DownloadExecutor) downloadSingle(ctx context.Context, task model.Task, 
 	return err
 }
 
-func (e *DownloadExecutor) probeDownloadSize(ctx context.Context, taskID string, access client.OpenListAccess, cfg model.AppConfig, rawURL string) (int64, error) {
+func (e *DownloadExecutor) probeDownloadSize(ctx context.Context, taskID string, access client.OpenListAccess, cfg model.AppConfig, rawURL string) (int64, string, error) {
 	headCtx, headCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer headCancel()
 
 	headReq, err := http.NewRequestWithContext(headCtx, "HEAD", rawURL, nil)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	usedOpenListAuth := applyDownloadHeaders(headReq, rawURL, access, cfg)
 	log.Printf("[download] HEAD request prepared: task=%s upstream=%s openlist_auth=%t", taskID, summarizeURL(rawURL), usedOpenListAuth)
@@ -592,8 +549,8 @@ func (e *DownloadExecutor) probeDownloadSize(ctx context.Context, taskID string,
 		statusCode := headResp.StatusCode
 		contentType := headResp.Header.Get("Content-Type")
 		headResp.Body.Close()
-		if statusCode < 400 && totalSize > 0 {
-			return totalSize, nil
+		if statusCode == http.StatusOK && totalSize > 0 {
+			return totalSize, strongETag(headResp), nil
 		}
 		log.Printf("[download] HEAD unavailable, probing with Range GET: task=%s upstream=%s status=%d content_type=%q size=%d", taskID, summarizeURL(rawURL), statusCode, contentType, totalSize)
 	} else {
@@ -605,67 +562,94 @@ func (e *DownloadExecutor) probeDownloadSize(ctx context.Context, taskID string,
 
 	rangeReq, err := http.NewRequestWithContext(rangeCtx, "GET", rawURL, nil)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	usedOpenListAuth = applyDownloadHeaders(rangeReq, rawURL, access, cfg)
 	rangeReq.Header.Set("Range", "bytes=0-0")
 	log.Printf("[download] Range probe prepared: task=%s upstream=%s openlist_auth=%t", taskID, summarizeURL(rawURL), usedOpenListAuth)
 	rangeResp, err := downloadHTTPClient.Do(rangeReq)
 	if err != nil {
-		return 0, fmt.Errorf("range probe request failed: %w", err)
+		return 0, "", fmt.Errorf("range probe request failed: %w", err)
 	}
 	defer rangeResp.Body.Close()
 
 	if rangeResp.StatusCode == http.StatusPartialContent {
-		totalSize, err := parseContentRangeTotal(rangeResp.Header.Get("Content-Range"))
-		if err != nil {
-			return 0, err
+		start, end, totalSize, err := parseContentRange(rangeResp.Header.Get("Content-Range"))
+		if err != nil || start != 0 || end != 0 {
+			return 0, "", fmt.Errorf("invalid range probe response: %q", rangeResp.Header.Get("Content-Range"))
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(rangeResp.Body, 1))
 		log.Printf("[download] Range probe ok: task=%s size=%s", taskID, formatBytes(totalSize))
-		return totalSize, nil
+		return totalSize, strongETag(rangeResp), nil
 	}
 	if rangeResp.StatusCode >= 400 {
-		return 0, fmt.Errorf("range probe upstream %s returned %d %s; content_type=%q body=%q", summarizeURL(rawURL), rangeResp.StatusCode, rangeResp.Status, rangeResp.Header.Get("Content-Type"), responseSnippet(rangeResp.Body, 512))
+		return 0, "", fmt.Errorf("range probe upstream %s returned %d %s; content_type=%q body=%q", summarizeURL(rawURL), rangeResp.StatusCode, rangeResp.Status, rangeResp.Header.Get("Content-Type"), responseSnippet(rangeResp.Body, 512))
 	}
-	return 0, fmt.Errorf("range probe returned %d %s, upstream does not support byte ranges", rangeResp.StatusCode, rangeResp.Status)
+	return 0, "", fmt.Errorf("range probe returned %d %s, upstream does not support byte ranges", rangeResp.StatusCode, rangeResp.Status)
 }
 
-func parseContentRangeTotal(value string) (int64, error) {
-	value = strings.TrimSpace(value)
-	slash := strings.LastIndex(value, "/")
-	if slash < 0 || slash == len(value)-1 {
-		return 0, fmt.Errorf("invalid Content-Range %q", value)
+// Weak validators cannot prove byte-for-byte identity across requests.
+func strongETag(r *http.Response) string {
+	v := r.Header.Get("ETag")
+	if len(v) < 2 || v[0] != '"' || v[len(v)-1] != '"' || strings.ContainsAny(v[1:len(v)-1], "\"\r\n") {
+		return ""
 	}
-	totalPart := strings.TrimSpace(value[slash+1:])
-	if totalPart == "*" {
-		return 0, fmt.Errorf("Content-Range total size is unknown: %q", value)
+	return v
+}
+
+// parseContentRange accepts a single byte range or the unsatisfied bytes */N
+// form. Unknown totals cannot establish safe download/resume boundaries.
+func parseContentRange(value string) (start, end, total int64, err error) {
+	invalid := fmt.Errorf("invalid Content-Range %q", value)
+	fields := strings.Fields(value)
+	if len(fields) != 2 || fields[0] != "bytes" {
+		return 0, 0, 0, invalid
 	}
-	total, err := strconv.ParseInt(totalPart, 10, 64)
-	if err != nil || total <= 0 {
-		return 0, fmt.Errorf("invalid Content-Range total size %q", value)
+	span, size, ok := strings.Cut(fields[1], "/")
+	total, err = strconv.ParseInt(size, 10, 64)
+	if !ok || err != nil || total <= 0 {
+		return 0, 0, 0, invalid
 	}
-	return total, nil
+	if span == "*" {
+		return -1, -1, total, nil
+	}
+	first, last, ok := strings.Cut(span, "-")
+	if !ok {
+		return 0, 0, 0, invalid
+	}
+	start, err = strconv.ParseInt(first, 10, 64)
+	if err != nil || start < 0 {
+		return 0, 0, 0, invalid
+	}
+	end, err = strconv.ParseInt(last, 10, 64)
+	if err != nil || end < start || end >= total {
+		return 0, 0, 0, invalid
+	}
+	return start, end, total, nil
 }
 
 func (e *DownloadExecutor) downloadMulti(ctx context.Context, task model.Task, access client.OpenListAccess, cfg model.AppConfig, rawURL, localPath string, threads int) error {
 	log.Printf("[download] multi-thread start: task=%s threads=%d", task.ID, threads)
 	e.taskLog(ctx, task.ID, "info", fmt.Sprintf("multi-thread download started: threads=%d", threads))
 
-	totalSize, err := e.probeDownloadSize(ctx, task.ID, access, cfg, rawURL)
-	if err != nil || totalSize <= 0 || threads <= 1 {
+	totalSize, validator, err := e.probeDownloadSize(ctx, task.ID, access, cfg, rawURL)
+	if err != nil || totalSize <= 0 || validator == "" || threads <= 1 {
 		if err != nil {
 			log.Printf("[download] size probe failed, falling back to single-thread: task=%s err=%v", task.ID, err)
 			e.taskLog(ctx, task.ID, "warn", "download size probe failed, fallback to single-thread GET: "+err.Error())
 		} else {
 			log.Printf("[download] size unknown, falling back to single-thread: task=%s size=%d", task.ID, totalSize)
-			e.taskLog(ctx, task.ID, "warn", "file size unknown, fallback to single-thread GET")
+			e.taskLog(ctx, task.ID, "warn", "size or strong ETag unavailable, using one GET")
 		}
 		return e.downloadSingle(ctx, task, access, cfg, rawURL, localPath)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
 		return fmt.Errorf("create download dir %s: %w", filepath.Dir(localPath), err)
+	}
+
+	if int64(threads) > totalSize {
+		threads = int(totalSize)
 	}
 
 	partPath := localPath + ".partmulti"
@@ -692,7 +676,7 @@ func (e *DownloadExecutor) downloadMulti(ctx context.Context, task model.Task, a
 	results := make(chan segmentResult, threads)
 	var wg sync.WaitGroup
 	var progressMu sync.Mutex
-	var totalDone int64
+	var totalDone, totalReceived int64
 
 	for i := 0; i < threads; i++ {
 		wg.Add(1)
@@ -705,10 +689,19 @@ func (e *DownloadExecutor) downloadMulti(ctx context.Context, task model.Task, a
 			}
 
 			var segErr error
+			var segmentDone int64
 			for attempt := 1; attempt <= segmentMaxAttempts; attempt++ {
-				segErr = e.downloadSegment(downloadCtx, file, access, cfg, rawURL, start, end, idx, func(n int64) {
+				var attemptDone int64
+				segErr = e.downloadSegment(downloadCtx, file, access, cfg, rawURL, start, end, totalSize, validator, idx, func(n int64) {
+					attemptDone += n
 					progressMu.Lock()
-					totalDone += n
+					// Retried bytes consume bandwidth, but overlapping writes
+					// do not create new completed bytes in this segment.
+					totalReceived += n
+					if attemptDone > segmentDone {
+						totalDone += attemptDone - segmentDone
+						segmentDone = attemptDone
+					}
 					progressMu.Unlock()
 				})
 				if segErr == nil {
@@ -735,55 +728,10 @@ func (e *DownloadExecutor) downloadMulti(ctx context.Context, task model.Task, a
 		close(results)
 	}()
 
-	startTime := time.Now()
-	lastSSE := time.Time{}
-	lastPersist := time.Time{}
-	var lastMetered int64
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
+	stop := e.startDownloadProgress(ctx, task, totalSize, func() (int64, int64) { progressMu.Lock(); defer progressMu.Unlock(); return totalDone, totalReceived }, cancel)
+	defer stop()
 	completedSegments := 0
 	var firstErr error
-	speedTracker := utils.NewSpeedTracker()
-	speedTracker.Sample(0, startTime)
-
-	reportProgress := func(force bool) {
-		now := time.Now()
-		progressMu.Lock()
-		done := totalDone
-		progressMu.Unlock()
-		finished := done >= totalSize && totalSize > 0
-		shouldSSE := force || finished || now.Sub(lastSSE) >= time.Second
-		shouldPersist := force || finished || now.Sub(lastPersist) >= 3*time.Second
-		if !shouldSSE && !shouldPersist {
-			return
-		}
-
-		progress := float64(done) * 100 / float64(totalSize)
-		speed := speedTracker.Sample(done, now)
-
-		if shouldPersist {
-			lastPersist = now
-			log.Printf("[download] progress: task=%s %.1f%% %s/%s %s/s (%d threads)",
-				task.ID, progress, formatBytes(done), formatBytes(totalSize), formatBytes(speed), threads)
-			if _, syncErr := e.taskService.SyncDownloadStatus(ctx, task.ID, client.DownloadStatus{
-				Status: "active", TotalLength: totalSize, CompletedLength: done, DownloadSpeed: speed,
-			}); syncErr != nil {
-				return
-			}
-		}
-
-		if shouldSSE && e.eventBus != nil {
-			lastSSE = now
-			e.eventBus.Publish(eventbus.TaskEvent{
-				TaskID: task.ID, Status: "downloading",
-				DlProg: progress, DlSpeed: speed, DlDone: done, DlTotal: totalSize,
-			})
-		}
-		if shouldSSE && e.tuner != nil && done > lastMetered {
-			e.tuner.RecordDownloadBytes(done - lastMetered)
-			lastMetered = done
-		}
-	}
 
 	for completedSegments < threads {
 		select {
@@ -799,15 +747,16 @@ func (e *DownloadExecutor) downloadMulti(ctx context.Context, task model.Task, a
 				log.Printf("[download] segment %d failed after %d attempts, fallback to single-thread: %v", result.index, segmentMaxAttempts, result.err)
 				e.taskLog(ctx, task.ID, "warn", fmt.Sprintf("multi-thread segment failed after %d attempts, fallback to single-thread: %v", segmentMaxAttempts, result.err))
 			}
-			reportProgress(true)
-		case <-ticker.C:
-			reportProgress(false)
 		case <-ctx.Done():
 			cancel()
+			wg.Wait() // Stop writers before closing/removing their file.
 			return ctx.Err()
 		}
 	}
 
+	if err := stop(); err != nil {
+		return err
+	}
 	if firstErr != nil {
 		_ = file.Close()
 		_ = os.Remove(partPath)
@@ -828,7 +777,9 @@ func (e *DownloadExecutor) downloadMulti(ctx context.Context, task model.Task, a
 	if info.Size() != totalSize {
 		return fmt.Errorf("multi-thread file size mismatch: expected=%s got=%s", formatBytes(totalSize), formatBytes(info.Size()))
 	}
-	_ = os.Remove(localPath)
+	if err := e.taskService.store.SetDownloadETag(ctx, task, ""); err != nil {
+		return err
+	}
 	if err := os.Rename(partPath, localPath); err != nil {
 		return fmt.Errorf("move temp file to final path: %w", err)
 	}
@@ -842,22 +793,29 @@ func (e *DownloadExecutor) downloadMulti(ctx context.Context, task model.Task, a
 	return err
 }
 
-func (e *DownloadExecutor) downloadSegment(ctx context.Context, file *os.File, access client.OpenListAccess, cfg model.AppConfig, rawURL string, start, end int64, index int, onProgress func(int64)) error {
+func (e *DownloadExecutor) downloadSegment(ctx context.Context, file *os.File, access client.OpenListAccess, cfg model.AppConfig, rawURL string, start, end, totalSize int64, validator string, index int, onProgress func(int64)) error {
 	req, err := http.NewRequestWithContext(ctx, "GET", rawURL, nil)
 	if err != nil {
 		return err
 	}
 	applyDownloadHeaders(req, rawURL, access, cfg)
+	req.Header.Set("If-Match", validator)
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 
 	resp, err := downloadHTTPClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("segment %d request failed: %w", index, err)
+		return fmt.Errorf("segment %d request failed: %w", index, client.TransferError(err))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusPartialContent {
 		return fmt.Errorf("segment %d upstream %s returned %d %s; body=%q", index, summarizeURL(rawURL), resp.StatusCode, resp.Status, responseSnippet(resp.Body, 512))
+	}
+
+	rangeStart, rangeEnd, rangeTotal, rangeErr := parseContentRange(resp.Header.Get("Content-Range"))
+	if validator == "" || strongETag(resp) != validator || rangeErr != nil || rangeStart != start || rangeEnd != end || rangeTotal != totalSize ||
+		(resp.ContentLength >= 0 && resp.ContentLength != end-start+1) {
+		return fmt.Errorf("segment %d invalid Content-Range %q or Content-Length %d", index, resp.Header.Get("Content-Range"), resp.ContentLength)
 	}
 
 	buf := make([]byte, 1024*1024)

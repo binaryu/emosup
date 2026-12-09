@@ -1,21 +1,32 @@
 <template>
-  <div class="scan-results-page">
+  <div class="scan-results-page page-stack" :aria-busy="scanStore.busy">
     <PageHeaderCard
-      title="扫描结果"
-      subtitle="确认匹配结果后，可以直接把扫描项批量创建成任务快照，进入后续任务队列。"
+      eyebrow="02 · 匹配确认"
+      title="匹配确认"
+      subtitle="核对影片与分集后加入队列。只移除入队成功项，失败项保留编辑，可继续处理。"
     >
-      <el-button @click="router.push('/tasks')">前往任务队列</el-button>
-      <el-button :loading="scanStore.loading" @click="scanStore.fetchScans()">刷新</el-button>
+      <el-button :disabled="scanStore.busy" @click="router.push(sourceReturn)">返回选择来源</el-button>
+      <el-button :disabled="scanStore.busy" @click="router.push(taskQueueLocation({ scan: focusedScanId || undefined }))">{{ focusedScanId ? '查看本批任务' : '任务队列' }}</el-button>
+      <el-button :loading="scanStore.loading" :disabled="scanStore.busy" @click="refreshScans">刷新</el-button>
     </PageHeaderCard>
 
+    <div v-if="focusedScanId" class="page-toolbar">
+      <span>本次扫描：<code>{{ focusedScanId }}</code></span>
+      <el-button link type="primary" @click="showAllScans">查看全部待确认结果</el-button>
+    </div>
+    <el-alert v-if="focusError" :title="focusError" type="warning" :closable="false" />
+    <div v-if="lastBatch" class="batch-result" role="status">
+      <span>已入队 {{ lastBatch.created }} 项<span v-if="lastBatch.failed">，{{ lastBatch.failed }} 项待处理</span>。</span>
+      <el-button type="primary" plain @click="router.push(taskQueueLocation({ scan: lastBatch.scanId }))">查看本批任务</el-button>
+    </div>
     <el-empty
       v-if="!scanStore.loading && validScans.length === 0"
-      description="暂无扫描结果，请先在文件浏览页面发起扫描"
+      description="当前没有待确认文件，可返回来源继续选择；已入队任务请到任务队列查看。"
       style="margin-top: 40px"
     />
 
-    <el-space v-else direction="vertical" fill size="large" style="width: 100%">
-      <el-card v-for="scan in validScans" :key="scan.id" class="scan-card">
+    <el-space v-else :inert="scanStore.busy" direction="vertical" fill size="large" style="width: 100%">
+      <el-card v-for="scan in validScans" :key="scan.id" class="scan-card" :class="{ 'is-focused': scan.id === focusedScanId }" :id="`scan-${scan.id}`">
         <template #header>
           <div class="scan-header">
             <div>
@@ -37,22 +48,23 @@
             <div class="scan-actions">
               <el-checkbox
                 :model-value="keepLocalFor(scan.id)"
+                :disabled="scan.source === 'bt' || scanStore.busy"
                 @update:model-value="(value: boolean) => setKeepLocal(scan.id, value)"
-              >保留本地文件</el-checkbox>
+              >{{ scan.source === 'bt' ? '强制保留本地文件（BT 做种）' : '保留本地文件' }}</el-checkbox>
               <el-button
                 type="primary"
                 size="small"
-                :disabled="(selectedItemIdsByScan[scan.id] || []).length === 0"
-                :loading="taskStore.loading"
+                :disabled="scanStore.busy || (selectedItemIdsByScan[scan.id] || []).length === 0"
+                :loading="scanStore.submitting"
                 @click="createTasks(scan.id)"
               >
-                创建任务
+                加入队列
               </el-button>
               <el-button
                 type="danger"
                 plain
                 size="small"
-                :disabled="(selectedItemIdsByScan[scan.id] || []).length === 0"
+                :disabled="scanStore.busy || (selectedItemIdsByScan[scan.id] || []).length === 0"
                 :loading="scanStore.deleting"
                 @click="deleteSelectedItems(scan.id)"
               >
@@ -96,8 +108,7 @@
             :data="scan.items"
             row-key="id"
             stripe
-            @select="(rows: ScanItem[]) => { selectedItemIdsByScan = { ...selectedItemIdsByScan, [scan.id]: rows.map(r => r.id) } }"
-            @select-all="(rows: ScanItem[]) => { selectedItemIdsByScan = { ...selectedItemIdsByScan, [scan.id]: rows.map(r => r.id) } }"
+            @selection-change="(rows: ScanItem[]) => onSelectionChange(scan.id, rows)"
             @row-click="(row: ScanItem, _column: unknown, event: MouseEvent) => onRowClick(scan.id, row, event)"
           >
             <el-table-column type="expand" width="48">
@@ -108,7 +119,7 @@
           <el-table-column
             type="selection"
             width="42"
-            :selectable="(row: ScanItem) => canCreateTask(row, scan.source)"
+            :reserve-selection="true"
           />
           <el-table-column prop="file_name" label="文件名" min-width="200" show-overflow-tooltip />
           <el-table-column label="大小" width="100" align="right">
@@ -171,7 +182,7 @@
                 <el-checkbox
                   class="item-check"
                   :model-value="isItemSelected(scan.id, row.id)"
-                  :disabled="!canCreateTask(row, scan.source)"
+                  :disabled="scanStore.busy"
                   @click.stop
                   @change="toggleItemSelect(scan.id, row)"
                 />
@@ -234,25 +245,33 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { TableInstance } from 'element-plus'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 
 import PageHeaderCard from '@/components/PageHeaderCard.vue'
 import ScanItemEditor from '@/components/ScanItemEditor.vue'
 import StatusTag from '@/components/StatusTag.vue'
-import { useScanStore } from '@/stores/scans'
+import { scanItemTaskError, useScanStore } from '@/stores/scans'
 import { useTaskStore } from '@/stores/tasks'
 import type { ScanItem, ScanSession } from '@/types/api'
 import { formatSizeInMB } from '@/utils/format'
+import { apiGet } from '@/utils/api'
+import { safeReturnTo, scanLocation, taskQueueLocation } from '@/utils/navigation'
 
 const router = useRouter()
+const route = useRoute()
+const focusedScanId = computed(() => typeof route.query.scan === 'string' ? route.query.scan : '')
+const sourceReturn = computed(() => safeReturnTo(route.query.from, '/browse'))
+const focusError = ref('')
+const lastBatch = ref<{ scanId: string; created: number; failed: number }>()
+let alive = true
 const scanStore = useScanStore()
 const taskStore = useTaskStore()
 
 const validScans = computed(() => {
-  return scanStore.scans.filter((s) => s.total_count > 0 && s.items && s.items.length > 0)
+  return scanStore.scans.filter((s) => s.total_count > 0 && s.items && s.items.length > 0 && (!focusedScanId.value || s.id === focusedScanId.value))
 })
 
 const selectedItemIdsByScan = ref<Record<string, string[]>>({})
@@ -261,9 +280,21 @@ const viewMode = ref<'table' | 'card'>(typeof window !== 'undefined' && window.i
 const expandedItemIds = ref<Set<string>>(new Set())
 const tableRefs = ref<Record<string, TableInstance | null>>({})
 const keepLocalByScan = ref<Record<string, boolean>>({})
+let syncingSelection = false
+
+watch(() => validScans.value.map((scan) => [scan.id, scan.items.map((row) => row.id)]), () => {
+  const next: Record<string, string[]> = {}
+  for (const scan of validScans.value) {
+    const ids = new Set(scan.items.map((row) => row.id))
+    next[scan.id] = (selectedItemIdsByScan.value[scan.id] ?? []).filter((id) => ids.has(id))
+  }
+  selectedItemIdsByScan.value = next
+  lastClickedIndexByScan.value = {}
+  restoreTableSelection()
+}, { flush: 'post' })
 
 function keepLocalFor(scanId: string) {
-  return Boolean(keepLocalByScan.value[scanId])
+  return scanStore.scans.find((scan) => scan.id === scanId)?.source === 'bt' || Boolean(keepLocalByScan.value[scanId])
 }
 
 function setKeepLocal(scanId: string, value: boolean) {
@@ -297,9 +328,25 @@ function syncTableSelection(scanId: string) {
   const scan = validScans.value.find((s) => s.id === scanId)
   if (!scan) return
   const ids = new Set(selectedItemIdsByScan.value[scanId] ?? [])
-  for (const row of scan.items) {
-    table.toggleRowSelection(row, ids.has(row.id))
+  syncingSelection = true
+  try {
+    table.clearSelection()
+    for (const row of scan.items) {
+      if (ids.has(row.id)) table.toggleRowSelection(row, true)
+    }
+  } finally {
+    syncingSelection = false
   }
+}
+
+function onSelectionChange(scanId: string, rows: ScanItem[]) {
+  if (syncingSelection) return
+  selectedItemIdsByScan.value = { ...selectedItemIdsByScan.value, [scanId]: rows.map((row) => row.id) }
+}
+
+function setSelection(scanId: string, ids: string[]) {
+  selectedItemIdsByScan.value = { ...selectedItemIdsByScan.value, [scanId]: [...new Set(ids)] }
+  syncTableSelection(scanId)
 }
 
 function restoreTableSelection() {
@@ -311,12 +358,13 @@ function restoreTableSelection() {
 }
 
 function onRowClick(scanId: string, row: ScanItem, event: MouseEvent) {
+  if (scanStore.busy) return
   const target = event.target as HTMLElement
   if (target.closest('.el-checkbox, .el-table__expand-icon, button, a, input, textarea')) {
     return
   }
   const scan = validScans.value.find((s) => s.id === scanId)
-  if (!scan || !canCreateTask(row, scan.source)) return
+  if (!scan) return
 
   const idx = scan.items.indexOf(row)
   if (idx < 0) return
@@ -326,15 +374,12 @@ function onRowClick(scanId: string, row: ScanItem, event: MouseEvent) {
     const [from, to] = [lastClickedIndexByScan.value[scanId], idx].sort((a, b) => a - b)
     const ids = new Set(selectedItemIdsByScan.value[scanId] ?? [])
     for (let i = from; i <= to; i++) {
-      const r = scan.items[i]
-      if (canCreateTask(r, scan.source)) ids.add(r.id)
+      ids.add(scan.items[i].id)
     }
-    selectedItemIdsByScan.value = { ...selectedItemIdsByScan.value, [scanId]: [...ids] }
-    syncTableSelection(scanId)
+    setSelection(scanId, [...ids])
   } else if (event.ctrlKey || event.metaKey) {
     // Ctrl+click: toggle this row.
-    const table = tableRefs.value[scanId]
-    table?.toggleRowSelection(row, !isItemSelected(scanId, row.id))
+    toggleItemSelect(scanId, row)
   }
   lastClickedIndexByScan.value = { ...lastClickedIndexByScan.value, [scanId]: idx }
 }
@@ -342,7 +387,7 @@ function onRowClick(scanId: string, row: ScanItem, event: MouseEvent) {
 // Ctrl+wheel: hold Ctrl and scroll — every row passing under the mouse cursor
 // gets selected, for fast bulk selection of long lists.
 function onCtrlWheel(event: WheelEvent) {
-  if (!event.ctrlKey || viewMode.value !== 'table') return
+  if (scanStore.busy || !event.ctrlKey || viewMode.value !== 'table') return
   const hit = document.elementFromPoint(event.clientX, event.clientY)
   if (!hit) return
   const rowEl = (hit as HTMLElement).closest('tr.el-table__row') as HTMLElement | null
@@ -354,8 +399,8 @@ function onCtrlWheel(event: WheelEvent) {
     const rows = Array.from(el.querySelectorAll('tr.el-table__row')) as HTMLElement[]
     const idx = rows.indexOf(rowEl)
     const row = scan.items[idx]
-    if (row && canCreateTask(row, scan.source)) {
-      tableRefs.value[scan.id]?.toggleRowSelection(row, true)
+    if (row) {
+      setSelection(scan.id, [...(selectedItemIdsByScan.value[scan.id] ?? []), row.id])
     }
     break
   }
@@ -366,13 +411,14 @@ function isItemSelected(scanId: string, itemId: string) {
 }
 
 function toggleItemSelect(scanId: string, row: ScanItem) {
+  if (scanStore.busy) return
   const current = new Set(selectedItemIdsByScan.value[scanId] ?? [])
   if (current.has(row.id)) {
     current.delete(row.id)
   } else {
     current.add(row.id)
   }
-  selectedItemIdsByScan.value = { ...selectedItemIdsByScan.value, [scanId]: [...current] }
+  setSelection(scanId, [...current])
 }
 
 function isExpanded(itemId: string) {
@@ -389,30 +435,47 @@ function toggleExpand(itemId: string) {
   expandedItemIds.value = next
 }
 
-function canCreateTask(row: ScanItem, scanSource?: string) {
-  const isLocal = scanSource === 'local' || scanSource === 'bt'
-  return Boolean(
-    row.confirmed &&
-      row.selected_item_type &&
-      row.selected_item_id > 0 &&
-      row.is_video &&
-      (isLocal || row.raw_url),
-  )
+function canCreateTask(row: ScanItem, scanSource: string) {
+  return !scanStore.busy && !scanItemTaskError(row, scanSource)
+}
+
+async function refreshScans() {
+  if (scanStore.busy) return
+  if (validScans.value.length) {
+    try {
+      await ElMessageBox.confirm('刷新会丢弃未保存的编辑，是否继续？', '刷新扫描结果', { type: 'warning' })
+    } catch { return }
+  }
+  try {
+    await scanStore.fetchScans()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : '刷新失败')
+  }
 }
 
 async function rescan(scan: ScanSession) {
+  if (scanStore.busy) return
+  if (scan.source === 'bt') {
+    ElMessage.info('请在 BT 页选择种子与文件重新扫描；BT 文件始终保留')
+    await router.push('/bt')
+    return
+  }
   try {
     const created = await scanStore.createScan(scan.path, scan.tmdb_id, scan.video_type, '', scan.source || '')
-    if (created) ElMessage.success(`重新扫描完成，${created.total_count} 个视频文件`)
+    if (created) {
+      ElMessage.success(`重新扫描完成，${created.total_count} 个视频文件`)
+      await router.push(scanLocation(created.id, sourceReturn.value))
+    }
   } catch (e) { ElMessage.error(e instanceof Error ? e.message : '扫描失败') }
 }
 
-async function selectEmptyMedia(scan: ScanSession) {
-  const ids = scan.items.filter(i => i.has_media === false && canCreateTask(i, scan.source)).map(i => i.id)
-  selectedItemIdsByScan.value = { ...selectedItemIdsByScan.value, [scan.id]: ids }
+function selectEmptyMedia(scan: ScanSession) {
+  if (scanStore.busy) return
+  setSelection(scan.id, scan.items.filter((item) => item.has_media === false).map((item) => item.id))
 }
 
-async function persistItem(scanId: string, itemId: string, row: ScanItem, showToast = true) {
+async function saveItem(scanId: string, itemId: string, row: ScanItem) {
+  if (scanStore.busy) return
   try {
     await scanStore.updateScanItem(scanId, itemId, {
       selected_item_type: row.selected_item_type,
@@ -420,17 +483,14 @@ async function persistItem(scanId: string, itemId: string, row: ScanItem, showTo
       selected_title: row.selected_title,
       confirmed: row.confirmed,
     })
-    if (showToast) {
-      ElMessage.success('扫描项已保存')
-    }
-    return true
+    ElMessage.success('扫描项已保存')
   } catch (error) {
     ElMessage.error(error instanceof Error ? error.message : '保存失败')
-    return false
   }
 }
 
 async function deleteScan(scanId: string) {
+  if (scanStore.busy) return
   try {
     await ElMessageBox.confirm(
       '确定要删除整个扫描结果吗？所有扫描项将被移除。此操作不可撤销。',
@@ -454,6 +514,7 @@ async function deleteScan(scanId: string) {
 }
 
 async function deleteItem(scanId: string, row: ScanItem) {
+  if (scanStore.busy) return
   try {
     await ElMessageBox.confirm(
       `确定要删除「${row.file_name}」吗？此操作不可撤销。`,
@@ -478,7 +539,8 @@ async function deleteItem(scanId: string, row: ScanItem) {
 }
 
 async function deleteSelectedItems(scanId: string) {
-  const itemIds = selectedItemIdsByScan.value[scanId] ?? []
+  if (scanStore.busy) return
+  const itemIds = [...(selectedItemIdsByScan.value[scanId] ?? [])]
   if (!itemIds.length) {
     ElMessage.warning('请先勾选要删除的扫描项')
     return
@@ -500,7 +562,7 @@ async function deleteSelectedItems(scanId: string) {
 
   try {
     const scan = await scanStore.deleteScanItems(scanId, itemIds)
-    selectedItemIdsByScan.value = { ...selectedItemIdsByScan.value, [scanId]: [] }
+    setSelection(scanId, (selectedItemIdsByScan.value[scanId] ?? []).filter((id) => !itemIds.includes(id)))
     ElMessage.success(`已删除 ${itemIds.length} 个扫描项`)
     handleScanEmptied(scanId, scan)
   } catch (error) {
@@ -509,115 +571,75 @@ async function deleteSelectedItems(scanId: string) {
 }
 
 function handleScanEmptied(scanId: string, scan: ScanSession) {
-  if (scan.total_count !== 0) return
-  const exists = scanStore.scans.some((s) => s.id === scanId)
-  if (!exists) {
-    if (scanStore.scans.length === 0) router.push('/tasks')
-  }
-}
-
-async function saveItem(scanId: string, itemId: string, row: ScanItem) {
-  await persistItem(scanId, itemId, row, true)
+  if (scan.total_count === 0) setSelection(scanId, [])
 }
 
 async function createSingleTask(scanId: string, row: ScanItem) {
-  if (!row.confirmed) {
-    row.confirmed = true
-  }
-
-  const scan = scanStore.scans.find((s) => s.id === scanId)
-  if (!canCreateTask(row, scan?.source)) {
-    ElMessage.warning('当前扫描项信息未补全，无法创建任务')
-    return
-  }
-
-  const saved = await persistItem(scanId, row.id, row, false)
-  if (!saved) {
-    return
-  }
-
-  try {
-    const result = await taskStore.batchCreateTasks(scanId, [row.id], keepLocalFor(scanId))
-    if (result.created.length) {
-      ElMessage.success('已加入任务队列')
-      // Remove from local scan data
-      if (scan) {
-        scan.items = scan.items.filter((item) => item.id !== row.id)
-        scan.total_count = scan.items.length
-        scan.matched_count = scan.items.filter((i) => i.match_status === 'matched').length
-        scan.unmatched_count = scan.total_count - scan.matched_count
-        if (scan.total_count === 0) {
-          scanStore.scans = scanStore.scans.filter((s) => s.id !== scanId)
-          if (scanStore.scans.length === 0) router.push('/tasks')
-        }
-      }
-    }
-    if (result.failed.length) {
-      await ElMessageBox.alert(
-        result.failed.map((item) => `${item.item_id}: ${item.reason}`).join('\n'),
-        `任务创建失败`,
-        {
-          confirmButtonText: '知道了',
-        },
-      )
-    }
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '创建任务失败')
-  }
+  await enqueueItems(scanId, [row.id])
 }
 
 async function createTasks(scanId: string) {
-  const itemIds = selectedItemIdsByScan.value[scanId] ?? []
+  await enqueueItems(scanId, [...(selectedItemIdsByScan.value[scanId] ?? [])])
+}
+
+async function enqueueItems(scanId: string, itemIds: string[]) {
+  if (scanStore.busy) return
   if (!itemIds.length) {
-    ElMessage.warning('请先勾选可创建任务的扫描项')
+    ElMessage.warning('请先勾选要创建任务的扫描项')
     return
   }
-
+  const names = new Map(scanStore.scans.find((scan) => scan.id === scanId)?.items.map((row) => [row.id, row.file_name]))
   try {
-    const result = await taskStore.batchCreateTasks(scanId, itemIds, keepLocalFor(scanId))
-    selectedItemIdsByScan.value = { ...selectedItemIdsByScan.value, [scanId]: [] }
-
-    // Remove created items from local scan data
-    const scan = scanStore.scans.find((s) => s.id === scanId)
-    if (scan) {
-      const createdIds = new Set(result.created.map((c) => c.item_id))
-      scan.items = scan.items.filter((item) => !createdIds.has(item.id))
-      scan.total_count = scan.items.length
-      scan.matched_count = scan.items.filter((i) => i.match_status === 'matched').length
-      scan.unmatched_count = scan.total_count - scan.matched_count
-      // Auto-remove empty scan card
-      if (scan.total_count === 0) {
-        scanStore.scans = scanStore.scans.filter((s) => s.id !== scanId)
-        if (scanStore.scans.length === 0) router.push('/tasks')
-      }
-    }
-
-    if (result.created.length) {
-      ElMessage.success(`已创建 ${result.created.length} 个任务`)
-    }
+    const result = await scanStore.saveAndEnqueue(scanId, itemIds, taskStore.batchCreateTasks, keepLocalFor(scanId))
+    lastBatch.value = { scanId, created: result.created.length, failed: result.failed.length }
+    const createdIds = new Set(result.created.map((item) => item.item_id))
+    setSelection(scanId, (selectedItemIdsByScan.value[scanId] ?? []).filter((id) => !createdIds.has(id)))
 
     if (result.failed.length) {
       await ElMessageBox.alert(
-        result.failed.map((item) => `${item.item_id}: ${item.reason}`).join('\n'),
-        `有 ${result.failed.length} 个扫描项未创建成功`,
-        {
-          confirmButtonText: '知道了',
-        },
+        `未成功项及其编辑、选择均已保留。\n${result.failed.map((item) => `${names.get(item.item_id) || item.item_id}: ${item.reason}`).join('\n')}`,
+        `已入队 ${result.created.length} 项，${result.failed.length} 项未成功`,
+        { confirmButtonText: '知道了', type: 'warning' },
       )
+    } else if (result.created.length) {
+      ElMessage.success(`已创建 ${result.created.length} 个任务`)
+    }
+    if (alive && !result.failed.length && result.created.length && !scanStore.scans.some(scan => scan.id === scanId)) {
+      await router.push(taskQueueLocation({ scan: scanId }))
     }
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '创建任务失败')
+    ElMessage.error(error instanceof Error ? error.message : '创建任务失败，编辑与选择已保留')
   }
 }
+
+function showAllScans() {
+  void router.replace({ path: '/scans', query: { from: sourceReturn.value } })
+}
+
+async function focusScan() {
+  const id = focusedScanId.value
+  focusError.value = ''
+  if (!id || scanStore.scans.some(scan => scan.id === id)) return
+  try {
+    const scan = await apiGet<ScanSession>(`/api/scans/${encodeURIComponent(id)}`)
+    if (alive && focusedScanId.value === id) scanStore.receiveScan(scan)
+  } catch {
+    if (alive && focusedScanId.value === id) focusError.value = '本次扫描已移除或已入队，可查看本批任务，或返回来源重新选择。'
+  }
+}
+watch(focusedScanId, () => void focusScan())
 
 onMounted(() => {
   syncViewMode()
   window.addEventListener('resize', syncViewMode)
   window.addEventListener('wheel', onCtrlWheel, { passive: true })
-  scanStore.fetchScans()
+  if (focusedScanId.value) void focusScan()
+  else if (!scanStore.scans.length) void refreshScans()
+  restoreTableSelection()
 })
 
 onBeforeUnmount(() => {
+  alive = false
   window.removeEventListener('resize', syncViewMode)
   window.removeEventListener('wheel', onCtrlWheel)
 })
@@ -628,9 +650,10 @@ onBeforeUnmount(() => {
   width: 100%;
 }
 
-.scan-card {
-  width: 100%;
-}
+.scan-card { width: 100%; }
+.scan-card.is-focused { border-color: var(--brand-border); }
+.batch-result { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 14px 16px; border: 1px solid var(--brand-border); border-radius: 12px; background: var(--brand-soft); }
+.page-toolbar code { overflow-wrap: anywhere; }
 
 .scan-header {
   display: flex;

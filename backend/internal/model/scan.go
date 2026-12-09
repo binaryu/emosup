@@ -20,6 +20,7 @@ const (
 )
 
 type ScanSession struct {
+	BTHash         string            `json:"bt_hash,omitempty"`
 	ID             string            `json:"id"`
 	Source         string            `json:"source"`
 	Path           string            `json:"path"`
@@ -48,6 +49,7 @@ type MatchCandidate struct {
 }
 
 type ScanItem struct {
+	BTFileIndex      *int              `json:"bt_file_index,omitempty"`
 	ID               string            `json:"id"`
 	ScanSessionID    string            `json:"scan_session_id"`
 	OpenListPath     string            `json:"openlist_path"`

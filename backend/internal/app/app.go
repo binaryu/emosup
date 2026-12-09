@@ -28,6 +28,8 @@ type App struct {
 	store     *store.FileStore
 	tuner     *service.Tuner
 	scheduler *scheduler.Manager
+	upgrade   *service.UpgradeService
+	restart   chan string
 	addr      string
 	frontend  string
 	dataRoot  string
@@ -92,6 +94,8 @@ func New() (_ *App, err error) {
 		tuner,
 	)
 
+	restart := make(chan string, 1)
+	upgrade := service.NewUpgradeService(restart)
 	frontendDist := findFrontendDistDir()
 	router := handler.NewRouter(handler.RouterDependencies{
 		Health:       handler.NewHealthHandler(),
@@ -108,7 +112,7 @@ func New() (_ *App, err error) {
 		Task:         handler.NewTaskHandler(taskService),
 		QBittorrent:  handler.NewQBittorrentHandler(qbittorrentService),
 		Cache:        handler.NewCacheHandler(cacheService),
-		Upgrade:      handler.NewUpgradeHandler(service.NewUpgradeService(fileStore)),
+		Upgrade:      handler.NewUpgradeHandler(upgrade),
 		FrontendDist: frontendDist,
 	})
 
@@ -139,6 +143,8 @@ func New() (_ *App, err error) {
 		store:     fileStore,
 		tuner:     tuner,
 		scheduler: manager,
+		upgrade:   upgrade,
+		restart:   restart,
 		addr:      addr,
 		frontend:  frontendDist,
 		dataRoot:  dataRoot,
@@ -146,11 +152,13 @@ func New() (_ *App, err error) {
 }
 
 // Run owns the listener, background workers and store for one server lifetime.
-func (a *App) Run(parent context.Context) error {
-	defer a.store.Close()
+// A non-empty path requests an in-place exec after all resources are released.
+func (a *App) Run(parent context.Context) (next string, err error) {
+	defer func() { err = errors.Join(err, a.store.Close()) }()
+	defer a.upgrade.Stop()
 	ln, err := net.Listen("tcp", a.addr)
 	if err != nil {
-		return err
+		return "", err
 	}
 	ctx, cancel := context.WithCancel(parent)
 	a.server.BaseContext = func(net.Listener) context.Context { return ctx }
@@ -164,6 +172,7 @@ func (a *App) Run(parent context.Context) error {
 	log.Printf("listening on http://%s  data=%s  frontend=%s", ln.Addr(), a.dataRoot, a.frontendOrNone())
 	select {
 	case <-parent.Done():
+	case next = <-a.restart:
 	case err = <-served:
 	}
 	cancel()
@@ -172,16 +181,19 @@ func (a *App) Run(parent context.Context) error {
 	if shutdownErr := a.server.Shutdown(drain); shutdownErr != nil {
 		_ = a.server.Close()
 		workers.Wait()
-		return shutdownErr
+		return "", shutdownErr
 	}
 	workers.Wait()
 	if err == nil {
 		err = <-served
 	}
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
+	if !errors.Is(err, http.ErrServerClosed) {
+		return "", err
 	}
-	return err
+	if parent.Err() != nil {
+		return "", nil
+	}
+	return next, nil
 }
 
 func (a *App) frontendOrNone() string {

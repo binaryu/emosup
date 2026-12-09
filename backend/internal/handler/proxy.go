@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net/http"
 	"strings"
 
@@ -65,7 +66,6 @@ func (h *ProxyHandler) download(c *gin.Context) {
 		return
 	}
 	rawURL = client.ResolveMaybeRelativeURL(cfg.OpenList.BaseURL, rawURL)
-	log.Printf("proxy raw url: %s", rawURL)
 
 	// Step 2: Proxy the download with proper headers
 	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodGet, rawURL, nil)
@@ -74,16 +74,17 @@ func (h *ProxyHandler) download(c *gin.Context) {
 		return
 	}
 
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-	req.Header.Set("Referer", strings.TrimRight(cfg.OpenList.BaseURL, "/")+"/")
-	if access.Token != "" {
-		req.Header.Set("Authorization", access.Token)
+	client.ApplyOpenListDownloadHeaders(req, access)
+	for _, k := range []string{"Range", "If-Range"} {
+		if v := c.GetHeader(k); v != "" {
+			req.Header.Set(k, v)
+		}
 	}
-
-	resp, err := http.DefaultClient.Do(req)
+	upstream := http.Client{CheckRedirect: client.DownloadRedirect}
+	resp, err := upstream.Do(req)
 	if err != nil {
-		log.Printf("proxy download failed for %s: %v", rawURL, err)
-		c.String(http.StatusBadGateway, "proxy download failed: "+err.Error())
+		log.Printf("proxy download failed: %v", client.TransferError(err))
+		c.String(http.StatusBadGateway, "proxy download failed")
 		return
 	}
 	defer resp.Body.Close()
@@ -96,7 +97,12 @@ func (h *ProxyHandler) download(c *gin.Context) {
 
 	// Stream the response to the client
 	fileName := extractFileName(openlistPath, resp)
-	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fileName))
+	c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": fileName}))
+	for _, k := range []string{"Accept-Ranges", "Content-Range", "ETag", "Last-Modified"} {
+		if v := resp.Header.Get(k); v != "" {
+			c.Header(k, v)
+		}
+	}
 	c.Header("Content-Type", resp.Header.Get("Content-Type"))
 	c.Header("Content-Length", resp.Header.Get("Content-Length"))
 	c.Status(resp.StatusCode)

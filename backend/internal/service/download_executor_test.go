@@ -83,7 +83,7 @@ func TestDownloadExecutorExecuteQueuedTask(t *testing.T) {
 	}
 }
 
-func TestDownloadExecutorRecoverDownloadingTaskWithoutGIDUsesLocalFile(t *testing.T) {
+func TestDownloadExecutorRecoveryRevalidatesUnfinishedFile(t *testing.T) {
 	t.Parallel()
 
 	fileStore := newTaskTestStore(t)
@@ -121,16 +121,16 @@ func TestDownloadExecutorRecoverDownloadingTaskWithoutGIDUsesLocalFile(t *testin
 	if err != nil {
 		t.Fatalf("recover task: %v", err)
 	}
-	if shouldResume {
-		t.Fatalf("expected no active download resume when local file is reusable")
+	if !shouldResume {
+		t.Fatal("unverified local file must be requeued for HTTP validation")
 	}
 
 	recoveredTask, err := taskService.GetTask(context.Background(), taskID)
 	if err != nil {
 		t.Fatalf("get task: %v", err)
 	}
-	if recoveredTask.Status != model.TaskStatusUploadPending {
-		t.Fatalf("expected upload_pending after recovery, got %s", recoveredTask.Status)
+	if recoveredTask.Status != model.TaskStatusQueued {
+		t.Fatalf("expected queued after recovery, got %s", recoveredTask.Status)
 	}
 }
 
@@ -265,6 +265,7 @@ func TestDownloadMultiSegmentIsolationRetry(t *testing.T) {
 	var mu sync.Mutex
 	segment0Attempts := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"test-version"`)
 		start, end := parseTestRange(r.Header.Get("Range"))
 		if start == 0 && end == fileSize/2-1 {
 			// Segment 0 fails once (transient 500), succeeds on retry.
@@ -342,5 +343,3 @@ func parseTestRange(value string) (int64, int64) {
 	}
 	return start, end
 }
-
-

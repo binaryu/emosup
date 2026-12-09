@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,11 @@ type ScanService struct {
 	matchService    *MatchService
 }
 
+type verifiedBTFile struct {
+	Index int
+	Size  int64
+}
+
 type CreateScanRequest struct {
 	Path      string   `json:"path"`
 	FilePath  string   `json:"file_path"`
@@ -29,6 +35,10 @@ type CreateScanRequest struct {
 	Source    string   `json:"source"`
 	TMDBID    int64    `json:"tmdb_id"`
 	VideoType string   `json:"video_type"`
+	// Set only by the qB service after verifying the selected files.
+	BTHash      string                    `json:"-"`
+	BTFiles     map[string]verifiedBTFile `json:"-"`
+	BTLocalRoot string                    `json:"-"`
 }
 
 type UpdateScanItemRequest struct {
@@ -55,6 +65,9 @@ func NewScanService(
 }
 
 func (s *ScanService) CreateScan(ctx context.Context, req CreateScanRequest) (model.ScanSession, error) {
+	if strings.EqualFold(req.Source, "bt") && (req.BTHash == "" || len(req.BTFiles) == 0 || !filepath.IsAbs(req.BTLocalRoot)) {
+		return model.ScanSession{}, errors.New("BT 扫描必须从 BT 下载页选择种子和文件")
+	}
 	// Normalize targets: file_paths (preferred) | file_path | path (directory)
 	targets := make([]string, 0, len(req.FilePaths)+2)
 	for _, p := range req.FilePaths {
@@ -86,6 +99,7 @@ func (s *ScanService) CreateScan(ctx context.Context, req CreateScanRequest) (mo
 	scan := model.ScanSession{
 		ID:        utils.NewID("scan"),
 		Source:    req.Source,
+		BTHash:    req.BTHash,
 		Path:      scanPath,
 		TMDBID:    req.TMDBID,
 		VideoType: req.VideoType,
@@ -150,6 +164,22 @@ func (s *ScanService) CreateScan(ctx context.Context, req CreateScanRequest) (mo
 		return model.ScanSession{}, errors.New("扫描未发现有效视频文件")
 	}
 
+	if req.BTHash != "" {
+		if len(items) != len(req.BTFiles) {
+			return model.ScanSession{}, errors.New("BT 文件列表在扫描期间发生变化，请刷新后重试")
+		}
+		for i := range items {
+			reference, ok := req.BTFiles[items[i].OpenListPath]
+			if !ok || items[i].FileSize != reference.Size {
+				return model.ScanSession{}, errors.New("BT 扫描文件与选择不一致或大小发生变化")
+			}
+			index := reference.Index
+			items[i].BTFileIndex = &index
+			// Persist the verified absolute path; a later root setting change
+			// must not silently redirect an existing scan to a different file.
+			items[i].OpenListPath = filepath.Join(req.BTLocalRoot, strings.TrimPrefix(items[i].OpenListPath, "/"))
+		}
+	}
 	scan.Items = items
 	scan.TotalCount = len(items)
 	for _, item := range items {

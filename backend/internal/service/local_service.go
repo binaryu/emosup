@@ -96,6 +96,17 @@ func (s *LocalService) resolve(relPath string) (absBase, fullPath, cleanRel stri
 	if rel, err := filepath.Rel(filepath.Clean(absBase), cleanedFull); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", "", "", errors.New("access denied")
 	}
+	absBase, err = filepath.EvalSymlinks(absBase)
+	if err != nil {
+		return "", "", "", err
+	}
+	fullPath, err = filepath.EvalSymlinks(fullPath)
+	if err != nil {
+		return "", "", "", err
+	}
+	if !pathInside(absBase, fullPath) {
+		return "", "", "", errors.New("access denied")
+	}
 	return absBase, fullPath, cleanRel, nil
 }
 
@@ -128,6 +139,22 @@ func (s *LocalService) ensureRootAccessible(absBase string) error {
 	}
 
 	return fmt.Errorf("本地目录不存在: %s（请在「系统配置 → 本地媒体」填写已存在的绝对路径）", absBase)
+}
+
+// verifiedFile returns the canonical on-disk path, not the browser display path.
+func (s *LocalService) verifiedFile(relPath string, expected int64) (LocalEntry, error) {
+	_, full, _, err := s.resolve(relPath)
+	if err != nil {
+		return LocalEntry{}, err
+	}
+	info, err := os.Stat(full)
+	if err != nil {
+		return LocalEntry{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || (expected > 0 && info.Size() != expected) {
+		return LocalEntry{}, errors.New("本地文件为空、已变化或不是常规文件，请重新扫描")
+	}
+	return LocalEntry{Name: info.Name(), Path: full, Size: info.Size()}, nil
 }
 
 func (s *LocalService) IsDir(_ context.Context, relPath string) bool {

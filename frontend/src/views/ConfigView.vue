@@ -155,14 +155,20 @@
               </el-form-item>
             </el-col>
           </el-row>
-          <el-form-item label="下载保存目录">
-            <el-input v-model="configStore.config.qbittorrent.save_path" placeholder="留空则使用本地媒体根目录/BT" />
+          <el-form-item label="qB 远端保存路径">
+            <el-input v-model="configStore.config.qbittorrent.save_path" placeholder="留空使用 qBittorrent 默认保存路径" />
+          </el-form-item>
+          <el-form-item label="远端路径前缀（可选）">
+            <el-input v-model="configStore.config.qbittorrent.remote_root" placeholder="例如 /downloads" />
+          </el-form-item>
+          <el-form-item label="本机可见目录（与远端前缀成对填写）">
+            <el-input v-model="configStore.config.qbittorrent.local_root" placeholder="例如 /media/BT，须位于本地媒体根目录下" />
           </el-form-item>
           <el-form-item>
             <el-button type="primary" plain :loading="testingQB" @click="testQBittorrent">测试连接</el-button>
           </el-form-item>
           <p class="field-hint">
-            用于「BT 下载」页添加磁力链接；保存目录须在本地媒体根目录下，否则无法扫描。上传后是否保留本地文件在「扫描结果」页按需勾选。
+            保存路径仅影响 qB 远端下载位置；路径映射将远端前缀替换为本机可见目录，不会挂载或复制文件。映射可留空，扫描路径仍须位于本地媒体根目录内。BT 转存强制保留本地文件以继续做种。请先保存配置再测试连接，并在 BT 页检查路径。
           </p>
         </el-form>
       </el-card>
@@ -245,7 +251,7 @@
           </div>
           <p class="field-hint">
             自动调优：根据实测带宽自动提高并行任务数 / 下载线程 / 上传分片与分片并发（只增不减，不会低于上方设置值）；实际开启的下载数会按剩余磁盘空间与任务实际大小收紧，不会把磁盘占满。
-            下载线程：多线程分段下载，4 线程约 4 倍速。分片并发：multipart 预签名分片并发上传。
+            支持文件版本校验的源站可分段下载，实际速度取决于源站和带宽。分片并发仅用于 multipart 上传。
             代理下载目录名：逗号分隔的根目录名，匹配到的走本地代理下载（用于夸克等 302 不兼容的网盘）。
           </p>
         </el-form>
@@ -369,7 +375,8 @@ const logContent = ref('')
 const logSource = ref('')
 const logError = ref('')
 const logLoading = ref(false)
-let healthTimer: number | undefined
+let upgradeTimer: number | undefined
+let disposed = false
 
 async function loadLogs() {
   logLoading.value = true
@@ -438,7 +445,8 @@ async function checkUpgrade() {
 }
 
 async function runUpgrade() {
-  if (!upgradeCheck.value?.has_update) return
+  if (!upgradeCheck.value?.has_update || upgrading.value) return
+  const expectedVersion = upgradeCheck.value.latest
   try {
     await ElMessageBox.confirm(
       `确定升级到 v${upgradeCheck.value.latest} 吗？升级期间服务将短暂中断，完成后自动重启。`,
@@ -471,7 +479,7 @@ async function runUpgrade() {
     return
   }
 
-  pollUpgradeStatus()
+  void pollUpgradeStatus(expectedVersion)
 }
 
 function upgradeStageText(stage: string) {
@@ -484,73 +492,49 @@ function upgradeStageText(stage: string) {
   }
 }
 
-let upgradeTimer: number | undefined
-let statusFailures = 0
-
-function pollUpgradeStatus() {
-  if (upgradeTimer) window.clearInterval(upgradeTimer)
-  upgradeTimer = window.setInterval(async () => {
-    try {
-      const resp = await apiFetch('/api/upgrade/status')
-      const data = await resp.json()
-      if (!data.success) {
-        // Shouldn't normally happen; keep polling.
-        return
-      }
-      statusFailures = 0
-      const st = data.data
-      if (st.error) {
-        window.clearInterval(upgradeTimer)
-        upgradeError.value = `升级失败：${st.error}`
-        upgrading.value = false
-        upgradeLoading.value = false
-        return
-      }
-      if (st.running) {
-        upgradeStatusText.value = upgradeStageText(st.stage)
-        upgradeProgress.value = Math.min(upgradeProgress.value + 2, 80)
-        return
-      }
-      if (st.success) {
-        window.clearInterval(upgradeTimer)
-        upgradeProgress.value = 90
-        upgradeStatusText.value = '升级完成，等待服务重启…'
-        waitForRestart()
-      }
-    } catch {
-      // Server is likely restarting — hand over to the health poller.
-      statusFailures += 1
-      if (statusFailures >= 2) {
-        window.clearInterval(upgradeTimer)
-        upgradeStatusText.value = '服务正在重启…'
-        waitForRestart()
-      }
+// The new process starts with an empty upgrade status. A healthy response
+// alone may still belong to the old process: confirm the installed version.
+async function pollUpgradeStatus(expected: string, idleSince = 0) {
+  if (disposed) return
+  try {
+    const resp = await apiFetch('/api/upgrade/status', { cache: 'no-store' })
+    const { success, data: st } = await resp.json()
+    if (!success) throw new Error('无法读取升级状态')
+    if (st.error) {
+      upgradeError.value = `升级失败：${st.error}`
+      upgrading.value = upgradeLoading.value = false
+      return
     }
-  }, 2000)
-}
-
-function waitForRestart() {
-  let attempts = 0
-  healthTimer = window.setInterval(async () => {
-    try {
-      const resp = await fetch('/api/health', { cache: 'no-store' })
-      if (resp.ok) {
-        window.clearInterval(healthTimer)
-        upgradeProgress.value = 100
-        upgradeStatusText.value = '升级完成，正在刷新…'
-        await new Promise((r) => setTimeout(r, 600))
-        window.location.reload()
+    if (st.version) expected = st.version
+    if (st.running) {
+      idleSince = 0
+      upgradeStatusText.value = upgradeStageText(st.stage)
+      upgradeProgress.value = Math.min(upgradeProgress.value + 2, 80)
+    } else {
+      idleSince ||= Date.now()
+      const versionResp = await apiFetch('/api/system/version', { cache: 'no-store' })
+      const version = await versionResp.json()
+      if (version.success && version.data?.version?.replace(/^v/, '') === expected.replace(/^v/, '')) {
+        if (!disposed) {
+          upgradeProgress.value = 100
+          window.location.reload()
+        }
         return
       }
-    } catch {
-      // server still down — keep polling
+      upgradeProgress.value = 90
+      upgradeStatusText.value = `等待新版本 v${expected.replace(/^v/, '')} 启动…`
     }
-    attempts += 1
-    upgradeProgress.value = Math.min(60 + attempts * 2, 95)
-    upgradeStatusText.value = attempts > 45
-      ? '服务未自动恢复，请在服务器执行: sudo systemctl restart emosup（可切换上方「升级日志」查看原因）'
-      : `等待服务重启… (${attempts * 2}s)`
-  }, 2000)
+  } catch {
+    idleSince ||= Date.now()
+    upgradeStatusText.value = '暂时无法连接，正在确认运行版本…'
+  }
+  if (disposed) return
+  if (idleSince && Date.now() - idleSince > 120_000) {
+    upgradeError.value = '未能确认新版本。请查看服务日志和运行版本，不要重复提交升级。'
+    upgrading.value = upgradeLoading.value = false
+    return
+  }
+  upgradeTimer = window.setTimeout(() => void pollUpgradeStatus(expected, idleSince), 2000)
 }
 
 onMounted(() => {
@@ -561,8 +545,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
-  if (healthTimer) window.clearInterval(healthTimer)
-  if (upgradeTimer) window.clearInterval(upgradeTimer)
+  disposed = true
+  window.clearTimeout(upgradeTimer)
 })
 </script>
 

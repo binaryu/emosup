@@ -101,10 +101,7 @@ type EmosSaveError struct {
 const (
 	uploadRetryMaxAttempts = 5
 	uploadRetryBackoff     = 500 * time.Millisecond
-	// uploadRequestTimeout bounds a single chunk upload attempt. It used to be
-	// 10 minutes, which turned a stalled connection (e.g. mainland VPS → R2)
-	// into a silent 50-minute hang across retries before any error surfaced.
-	uploadRequestTimeout = 3 * time.Minute
+	oneDriveGranule        = 320 * 1024 // non-final Graph upload-session fragments
 )
 
 // uploadStallTimeout aborts an in-flight chunk upload when no bytes are
@@ -112,6 +109,7 @@ const (
 // stopped responding). Slow-but-progressing uploads are never affected
 // because every read resets the timer. Variable so tests can shrink it.
 var uploadStallTimeout = 60 * time.Second
+
 func (e *EmosSaveError) Error() string {
 	if e == nil {
 		return ""
@@ -161,7 +159,7 @@ type EmosClient interface {
 	GetVideoTree(ctx context.Context, access EmosAccess, tmdbID int64, videoType string) (EmosVideoTree, error)
 	GetVideoBase(ctx context.Context, access EmosAccess, itemType string, itemID int64) (EmosVideoBase, error)
 	GetUploadToken(ctx context.Context, access EmosAccess, req EmosUploadTokenRequest) (EmosUploadTokenResult, error)
-	UploadFile(ctx context.Context, uploadType, uploadURL, filePath string, chunkSize int64, offset int64, onProgress func(EmosUploadProgress) error) error
+	UploadFile(ctx context.Context, uploadType, uploadURL, filePath string, chunkSize int64, offset int64, onProgress func(EmosUploadProgress) error, sent ...func(int64)) error
 	UploadMultipartPart(ctx context.Context, part EmosMultipartPart, filePath string, startByte, partSize int64) (string, error)
 	// UploadMultipartPartWithProgress is UploadMultipartPart with a live
 	// per-part byte counter (incremental bytes read so far, called from the
@@ -181,7 +179,9 @@ func NewHTTPEmosClient() *HTTPEmosClient {
 	return &HTTPEmosClient{
 		apiClient: &http.Client{Timeout: 60 * time.Second},
 		uploadClient: &http.Client{
-			Timeout: uploadRequestTimeout,
+			// A healthy whole-object PUT can take hours. The caller's deadline,
+			// stall watchdog and transport timeouts bound inactive requests.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 			Transport: &http.Transport{
 				// Fail fast when the storage endpoint is unreachable or the
 				// connection is silently dropped (common for mainland VPS →
@@ -388,7 +388,11 @@ func (c *HTTPEmosClient) GetUploadToken(ctx context.Context, access EmosAccess, 
 	return result, nil
 }
 
-func (c *HTTPEmosClient) UploadFile(ctx context.Context, uploadType, uploadURL, filePath string, chunkSize int64, offset int64, onProgress func(EmosUploadProgress) error) error {
+func (c *HTTPEmosClient) UploadFile(ctx context.Context, uploadType, uploadURL, filePath string, chunkSize int64, offset int64, onProgress func(EmosUploadProgress) error, sent ...func(int64)) error {
+	var recordSent func(int64)
+	if len(sent) != 0 {
+		recordSent = sent[0]
+	}
 	uploadType = strings.ToLower(strings.TrimSpace(uploadType))
 	if uploadType == "" {
 		uploadType = "onedrive"
@@ -421,6 +425,16 @@ func (c *HTTPEmosClient) UploadFile(ctx context.Context, uploadType, uploadURL, 
 	}
 
 	totalBytes := info.Size()
+	if offset < 0 || offset > totalBytes {
+		return fmt.Errorf("upload offset %d is outside file size %d", offset, totalBytes)
+	}
+
+	if uploadType == "r2" {
+		// PutObject replaces the whole object; it cannot resume from an offset.
+		offset, chunkSize = 0, totalBytes
+	} else {
+		chunkSize = max(int64(oneDriveGranule), min(chunkSize/oneDriveGranule, 191)*oneDriveGranule)
+	}
 
 	var uploadedBytes int64 = offset
 	for uploadedBytes < totalBytes {
@@ -437,7 +451,6 @@ func (c *HTTPEmosClient) UploadFile(ctx context.Context, uploadType, uploadURL, 
 			contentRange = fmt.Sprintf("bytes %d-%d/%d", startByte, endByte, totalBytes)
 		}
 
-		startedAt := time.Now()
 		_, uploadErr := c.putFileSectionWithRetry(
 			ctx,
 			uploadType+" upload chunk",
@@ -447,9 +460,12 @@ func (c *HTTPEmosClient) UploadFile(ctx context.Context, uploadType, uploadURL, 
 			partSize,
 			"application/octet-stream",
 			contentRange,
-			nil,
+			recordSent,
 			func(statusCode int) bool {
-				return acceptedUploadStatus(statusCode, uploadType == "r2")
+				if endByte+1 < totalBytes {
+					return statusCode == http.StatusAccepted
+				}
+				return statusCode == http.StatusOK || statusCode == http.StatusCreated || statusCode == http.StatusNoContent
 			},
 		)
 		if uploadErr != nil {
@@ -457,17 +473,12 @@ func (c *HTTPEmosClient) UploadFile(ctx context.Context, uploadType, uploadURL, 
 		}
 
 		uploadedBytes += partSize
-		elapsed := time.Since(startedAt)
-		speed := int64(0)
-		if elapsed > 0 {
-			speed = int64(float64(partSize) / elapsed.Seconds())
-		}
-
+		// Report confirmed bytes only. The executor owns the shared,
+		// clock-driven throughput estimate for all upload protocols.
 		if onProgress != nil {
 			if err := onProgress(EmosUploadProgress{
 				UploadedBytes: uploadedBytes,
 				TotalBytes:    totalBytes,
-				Speed:         speed,
 			}); err != nil {
 				return err
 			}
@@ -553,7 +564,7 @@ func (c *HTTPEmosClient) putFileSectionWithRetry(
 		// this attempt and the retry loop can try again.
 		attemptCtx, attemptCancel := context.WithCancel(ctx)
 
-		var lastProgressAt atomic.Int64
+		var lastProgressAt, bytesRead atomic.Int64
 		lastProgressAt.Store(time.Now().UnixNano())
 		var stalled atomic.Bool
 		stopMonitor := make(chan struct{})
@@ -587,6 +598,7 @@ func (c *HTTPEmosClient) putFileSectionWithRetry(
 		reqBody = &progressSectionReader{
 			r: reqBody,
 			fn: func(n int64) {
+				bytesRead.Add(n)
 				lastProgressAt.Store(time.Now().UnixNano())
 				if progress != nil {
 					progress(n)
@@ -610,12 +622,12 @@ func (c *HTTPEmosClient) putFileSectionWithRetry(
 		}
 
 		response, err := c.uploadClient.Do(request)
-		close(stopMonitor)
 		if err != nil {
+			close(stopMonitor)
 			if stalled.Load() {
 				lastErr = fmt.Errorf("%s stalled: no network progress for %s (connection to the storage endpoint may be blocked)", operation, uploadStallTimeout)
 			} else {
-				lastErr = err
+				lastErr = TransferError(err)
 			}
 			attemptCancel()
 			if attempt < uploadRetryMaxAttempts {
@@ -625,10 +637,20 @@ func (c *HTTPEmosClient) putFileSectionWithRetry(
 			}
 			continue
 		}
-		attemptCancel()
-
+		if isSuccess(response.StatusCode) {
+			etag := strings.Trim(response.Header.Get("ETag"), `"`)
+			response.Body.Close()
+			close(stopMonitor)
+			attemptCancel()
+			if bytesRead.Load() != partSize {
+				return "", fmt.Errorf("%s accepted before request body was sent", operation)
+			}
+			return etag, nil
+		}
 		body, readErr := io.ReadAll(io.LimitReader(response.Body, 4096))
 		response.Body.Close()
+		close(stopMonitor)
+		attemptCancel()
 		if readErr != nil {
 			lastErr = readErr
 			if attempt < uploadRetryMaxAttempts {
@@ -639,8 +661,8 @@ func (c *HTTPEmosClient) putFileSectionWithRetry(
 			continue
 		}
 
-		if isSuccess(response.StatusCode) {
-			return strings.Trim(response.Header.Get("ETag"), `"`), nil
+		if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusGone || response.StatusCode == http.StatusNotFound {
+			return "", fmt.Errorf("%s: HTTP %d: %w", operation, response.StatusCode, ErrUploadSessionExpired)
 		}
 
 		message := strings.TrimSpace(string(body))
@@ -657,6 +679,8 @@ func (c *HTTPEmosClient) putFileSectionWithRetry(
 	}
 	return "", lastErr
 }
+
+var ErrUploadSessionExpired = errors.New("storage upload URL expired or no longer usable")
 
 func retryableUploadStatus(statusCode int) bool {
 	return statusCode == http.StatusTooManyRequests || statusCode >= http.StatusInternalServerError
@@ -833,6 +857,9 @@ func (c *HTTPEmosClient) SaveVideo(ctx context.Context, access EmosAccess, req E
 		return EmosSaveVideoResult{}, err
 	}
 
+	if strings.TrimSpace(result.MediaID) == "" {
+		return EmosSaveVideoResult{}, errors.New("emos did not confirm save with a media_id")
+	}
 	return result, nil
 }
 
@@ -940,17 +967,6 @@ func multipartSizeBounds(raw json.RawMessage) (int64, int64) {
 		return maxInt64(0, bounds.Min), maxInt64(0, bounds.Max)
 	}
 	return 0, 0
-}
-
-func acceptedUploadStatus(statusCode int, r2 bool) bool {
-	switch statusCode {
-	case http.StatusOK, http.StatusCreated, http.StatusAccepted, http.StatusNoContent:
-		return true
-	case http.StatusPermanentRedirect:
-		return !r2
-	default:
-		return false
-	}
 }
 
 func maxInt64(a, b int64) int64 {

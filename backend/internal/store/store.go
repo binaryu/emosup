@@ -240,15 +240,15 @@ func (s *FileStore) SaveScan(scan model.ScanSession) error {
 	defer func() { _ = tx.Rollback() }()
 
 	_, err = tx.Exec(`
-INSERT INTO scans(id, source, path, tmdb_id, video_type, status, total_count, matched_count, unmatched_count, created_at, updated_at)
-VALUES(?,?,?,?,?,?,?,?,?,?,?)
+INSERT INTO scans(id, source, path, tmdb_id, video_type, status, total_count, matched_count, unmatched_count, created_at, updated_at, bt_hash)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(id) DO UPDATE SET
   source=excluded.source, path=excluded.path, tmdb_id=excluded.tmdb_id, video_type=excluded.video_type,
   status=excluded.status, total_count=excluded.total_count, matched_count=excluded.matched_count,
-  unmatched_count=excluded.unmatched_count, updated_at=excluded.updated_at`,
+  unmatched_count=excluded.unmatched_count, updated_at=excluded.updated_at, bt_hash=excluded.bt_hash`,
 		scan.ID, scan.Source, scan.Path, scan.TMDBID, scan.VideoType, string(scan.Status),
 		scan.TotalCount, scan.MatchedCount, scan.UnmatchedCount,
-		formatTime(scan.CreatedAt), formatTime(scan.UpdatedAt),
+		formatTime(scan.CreatedAt), formatTime(scan.UpdatedAt), scan.BTHash,
 	)
 	if err != nil {
 		return err
@@ -283,12 +283,12 @@ func insertScanItem(ctx context.Context, tx *sql.Tx, item model.ScanItem) error 
 INSERT INTO scan_items(
   id, scan_session_id, openlist_path, file_name, file_size, raw_url, is_video, has_media,
   parsed_json, match_status, match_reason, match_candidates_json,
-  selected_item_type, selected_item_id, selected_title, confirmed, created_at, updated_at
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+  selected_item_type, selected_item_id, selected_title, confirmed, created_at, updated_at, bt_file_index
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		item.ID, item.ScanSessionID, item.OpenListPath, item.FileName, item.FileSize, item.RawURL,
 		boolToInt(item.IsVideo), hasMedia, string(parsed), string(item.MatchStatus), item.MatchReason, string(cands),
 		item.SelectedItemType, item.SelectedItemID, item.SelectedTitle, boolToInt(item.Confirmed),
-		formatTime(item.CreatedAt), formatTime(item.UpdatedAt),
+		formatTime(item.CreatedAt), formatTime(item.UpdatedAt), item.BTFileIndex,
 	)
 	return err
 }
@@ -313,10 +313,10 @@ func (s *FileStore) scanMeta(id string) (model.ScanSession, error) {
 	var scan model.ScanSession
 	var status, created, updated string
 	err := s.db.QueryRow(`
-SELECT id, source, path, tmdb_id, video_type, status, total_count, matched_count, unmatched_count, created_at, updated_at
+SELECT id, source, path, tmdb_id, video_type, status, total_count, matched_count, unmatched_count, created_at, updated_at, COALESCE(bt_hash, '')
 FROM scans WHERE id = ?`, id).Scan(
 		&scan.ID, &scan.Source, &scan.Path, &scan.TMDBID, &scan.VideoType, &status,
-		&scan.TotalCount, &scan.MatchedCount, &scan.UnmatchedCount, &created, &updated,
+		&scan.TotalCount, &scan.MatchedCount, &scan.UnmatchedCount, &created, &updated, &scan.BTHash,
 	)
 	if err != nil {
 		return model.ScanSession{}, err
@@ -328,11 +328,7 @@ FROM scans WHERE id = ?`, id).Scan(
 }
 
 func (s *FileStore) listScanItems(scanID string) ([]model.ScanItem, error) {
-	rows, err := s.db.Query(`
-SELECT id, scan_session_id, openlist_path, file_name, file_size, raw_url, is_video, has_media,
-       parsed_json, match_status, match_reason, match_candidates_json,
-       selected_item_type, selected_item_id, selected_title, confirmed, created_at, updated_at
-FROM scan_items WHERE scan_session_id = ? ORDER BY file_name ASC`, scanID)
+	rows, err := s.db.Query(`SELECT `+scanItemColumns+` FROM scan_items WHERE scan_session_id = ? ORDER BY file_name ASC`, scanID)
 	if err != nil {
 		return nil, err
 	}
@@ -349,6 +345,10 @@ FROM scan_items WHERE scan_session_id = ? ORDER BY file_name ASC`, scanID)
 	return items, rows.Err()
 }
 
+const scanItemColumns = `id, scan_session_id, openlist_path, file_name, file_size, raw_url, is_video, has_media,
+       parsed_json, match_status, match_reason, match_candidates_json,
+       selected_item_type, selected_item_id, selected_title, confirmed, created_at, updated_at, bt_file_index`
+
 type scannable interface {
 	Scan(dest ...any) error
 }
@@ -361,7 +361,7 @@ func scanItemFromRow(row scannable) (model.ScanItem, error) {
 	err := row.Scan(
 		&item.ID, &item.ScanSessionID, &item.OpenListPath, &item.FileName, &item.FileSize, &item.RawURL,
 		&isVideo, &hasMedia, &parsedJSON, &matchStatus, &item.MatchReason, &candsJSON,
-		&item.SelectedItemType, &item.SelectedItemID, &item.SelectedTitle, &confirmed, &created, &updated,
+		&item.SelectedItemType, &item.SelectedItemID, &item.SelectedTitle, &confirmed, &created, &updated, &item.BTFileIndex,
 	)
 	if err != nil {
 		return model.ScanItem{}, err
@@ -419,7 +419,7 @@ func getScanItemTx(ctx context.Context, tx *sql.Tx, scanID, itemID string) (mode
 	row := tx.QueryRowContext(ctx, `
 SELECT id, scan_session_id, openlist_path, file_name, file_size, raw_url, is_video, has_media,
        parsed_json, match_status, match_reason, match_candidates_json,
-       selected_item_type, selected_item_id, selected_title, confirmed, created_at, updated_at
+       selected_item_type, selected_item_id, selected_title, confirmed, created_at, updated_at, bt_file_index
 FROM scan_items WHERE scan_session_id = ? AND id = ?`, scanID, itemID)
 	return scanItemFromRow(row)
 }
@@ -500,10 +500,20 @@ func (s *FileStore) DeleteScanItems(scanID string, itemIDs []string) (model.Scan
 	return s.GetScan(scanID)
 }
 
-func (s *FileStore) ListScans() ([]model.ScanSession, error) {
-	rows, err := s.db.Query(`
-SELECT id, source, path, tmdb_id, video_type, status, total_count, matched_count, unmatched_count, created_at, updated_at
-FROM scans WHERE status = 'completed' AND total_count > 0 ORDER BY created_at DESC`)
+func (s *FileStore) ListScans() ([]model.ScanSession, error) { return s.listScans(false) }
+
+func (s *FileStore) ListBTScans() ([]model.ScanSession, error) { return s.listScans(true) }
+
+func (s *FileStore) listScans(btOnly bool) ([]model.ScanSession, error) {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	const filter = "status = 'completed' AND total_count > 0 AND (? = 0 OR bt_hash <> '')"
+	rows, err := tx.Query(`
+SELECT id, source, path, tmdb_id, video_type, status, total_count, matched_count, unmatched_count, created_at, updated_at, COALESCE(bt_hash, '')
+FROM scans WHERE `+filter+` ORDER BY created_at DESC, id`, boolToInt(btOnly))
 	if err != nil {
 		return nil, err
 	}
@@ -515,24 +525,49 @@ FROM scans WHERE status = 'completed' AND total_count > 0 ORDER BY created_at DE
 		var status, created, updated string
 		if err := rows.Scan(
 			&scan.ID, &scan.Source, &scan.Path, &scan.TMDBID, &scan.VideoType, &status,
-			&scan.TotalCount, &scan.MatchedCount, &scan.UnmatchedCount, &created, &updated,
+			&scan.TotalCount, &scan.MatchedCount, &scan.UnmatchedCount, &created, &updated, &scan.BTHash,
 		); err != nil {
 			return nil, err
 		}
 		scan.Status = model.ScanSessionStatus(status)
 		scan.CreatedAt = parseTime(created)
 		scan.UpdatedAt = parseTime(updated)
-		items, err := s.listScanItems(scan.ID)
+		scans = append(scans, scan)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	byID := make(map[string]int, len(scans))
+	for i := range scans {
+		byID[scans[i].ID] = i
+	}
+	// Two queries on one read snapshot, not one nested connection per scan.
+	items, err := tx.Query("SELECT "+scanItemColumns+" FROM scan_items WHERE scan_session_id IN (SELECT id FROM scans WHERE "+filter+") ORDER BY scan_session_id, file_name, id", boolToInt(btOnly))
+	if err != nil {
+		return nil, err
+	}
+	defer items.Close()
+	for items.Next() {
+		item, err := scanItemFromRow(items)
 		if err != nil {
 			return nil, err
 		}
-		if len(items) == 0 {
-			continue
-		}
-		scan.Items = items
-		scans = append(scans, scan)
+		i := byID[item.ScanSessionID]
+		scans[i].Items = append(scans[i].Items, item)
 	}
-	return scans, rows.Err()
+	if err := items.Err(); err != nil {
+		return nil, err
+	}
+	nonempty := scans[:0]
+	for _, scan := range scans {
+		if len(scan.Items) > 0 {
+			nonempty = append(nonempty, scan)
+		}
+	}
+	return nonempty, nil
 }
 
 // ---------- tasks ----------
@@ -542,92 +577,15 @@ func (s *FileStore) SaveTask(task model.Task) error {
 }
 
 func (s *FileStore) upsertTask(task model.Task) error {
-	var finished any
-	if task.FinishedAt != nil {
-		finished = formatTime(*task.FinishedAt)
+	tx, err := s.beginWrite(context.Background())
+	if err != nil {
+		return err
 	}
-	var lastErr any
-	if task.Result.LastErrorAt != nil {
-		lastErr = formatTime(*task.Result.LastErrorAt)
+	defer func() { _ = tx.Rollback() }()
+	if err := upsertTaskTx(context.Background(), tx.Tx, task); err != nil {
+		return err
 	}
-	var season, episode any
-	if task.Parsed.Season != nil {
-		season = *task.Parsed.Season
-	}
-	if task.Parsed.Episode != nil {
-		episode = *task.Parsed.Episode
-	}
-	presignsJSON, _ := json.Marshal(task.Upload.MultipartPresigns)
-	partsJSON, _ := json.Marshal(task.Upload.MultipartParts)
-	if len(presignsJSON) == 0 {
-		presignsJSON = []byte("[]")
-	}
-	if len(partsJSON) == 0 {
-		partsJSON = []byte("[]")
-	}
-
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	_, err := s.db.Exec(`
-INSERT INTO tasks(
-  id, scan_session_id, scan_item_id, status, paused, retry_count, keep_local_file,
-  source_type, source_path, source_raw_url, source_file_name, source_file_size,
-  parsed_season, parsed_episode, parsed_is_special,
-  target_tmdb_id, target_item_type, target_item_id, target_title,
-  dl_save_dir, dl_local_path, dl_status, dl_total_bytes, dl_completed_bytes, dl_progress, dl_speed,
-  ul_storage, ul_file_id, ul_upload_url, ul_upload_type, ul_multipart_size_min, ul_multipart_size_max,
-  ul_multipart_presigns, ul_multipart_parts, ul_media_id, ul_total_bytes, ul_uploaded_bytes, ul_progress, ul_speed,
-  ul_status, ul_save_retry_count, ul_last_save_error,
-  result_error_message, result_error_stage, result_error_code, result_last_error_at,
-  created_at, updated_at, finished_at
-) VALUES (
-  ?,?,?,?,?,?,?,
-  ?,?,?,?,?,
-  ?,?,?,
-  ?,?,?,?,
-  ?,?,?,?,?,?,?,
-  ?,?,?,?,?,?,
-  ?,?,?,?,?,?,?,
-  ?,?,?,
-  ?,?,?,?,
-  ?,?,?
-)
-ON CONFLICT(id) DO UPDATE SET
-  scan_session_id=excluded.scan_session_id, scan_item_id=excluded.scan_item_id, status=excluded.status,
-  paused=excluded.paused, retry_count=excluded.retry_count, keep_local_file=excluded.keep_local_file,
-  source_type=excluded.source_type, source_path=excluded.source_path, source_raw_url=excluded.source_raw_url,
-  source_file_name=excluded.source_file_name, source_file_size=excluded.source_file_size,
-  parsed_season=excluded.parsed_season, parsed_episode=excluded.parsed_episode, parsed_is_special=excluded.parsed_is_special,
-  target_tmdb_id=excluded.target_tmdb_id, target_item_type=excluded.target_item_type,
-  target_item_id=excluded.target_item_id, target_title=excluded.target_title,
-  dl_save_dir=excluded.dl_save_dir, dl_local_path=excluded.dl_local_path,
-  dl_status=excluded.dl_status, dl_total_bytes=excluded.dl_total_bytes, dl_completed_bytes=excluded.dl_completed_bytes,
-  dl_progress=excluded.dl_progress, dl_speed=excluded.dl_speed,
-  ul_storage=excluded.ul_storage, ul_file_id=excluded.ul_file_id, ul_upload_url=excluded.ul_upload_url,
-  ul_upload_type=excluded.ul_upload_type, ul_multipart_size_min=excluded.ul_multipart_size_min,
-  ul_multipart_size_max=excluded.ul_multipart_size_max, ul_multipart_presigns=excluded.ul_multipart_presigns,
-  ul_multipart_parts=excluded.ul_multipart_parts,
-  ul_media_id=excluded.ul_media_id, ul_total_bytes=excluded.ul_total_bytes, ul_uploaded_bytes=excluded.ul_uploaded_bytes,
-  ul_progress=excluded.ul_progress, ul_speed=excluded.ul_speed, ul_status=excluded.ul_status,
-  ul_save_retry_count=excluded.ul_save_retry_count, ul_last_save_error=excluded.ul_last_save_error,
-  result_error_message=excluded.result_error_message, result_error_stage=excluded.result_error_stage,
-  result_error_code=excluded.result_error_code, result_last_error_at=excluded.result_last_error_at,
-  updated_at=excluded.updated_at, finished_at=excluded.finished_at`,
-		task.ID, task.ScanSessionID, task.ScanItemID, string(task.Status), boolToInt(task.Paused), task.RetryCount, boolToInt(task.KeepLocalFile),
-		task.Source.Type, task.Source.Path, task.Source.RawURL, task.Source.FileName, task.Source.FileSize,
-		season, episode, boolToInt(task.Parsed.IsSpecial),
-		task.Target.TMDBID, task.Target.ItemType, task.Target.ItemID, task.Target.Title,
-		task.Download.SaveDir, task.Download.LocalPath, task.Download.Status,
-		task.Download.TotalBytes, task.Download.CompletedBytes, task.Download.Progress, task.Download.Speed,
-		task.Upload.Storage, task.Upload.FileID, task.Upload.UploadURL, task.Upload.UploadType,
-		task.Upload.MultipartSizeMin, task.Upload.MultipartSizeMax, string(presignsJSON), string(partsJSON),
-		task.Upload.MediaID,
-		task.Upload.TotalBytes, task.Upload.UploadedBytes, task.Upload.Progress, task.Upload.Speed,
-		task.Upload.Status, task.Upload.SaveRetryCount, task.Upload.LastSaveError,
-		task.Result.ErrorMessage, task.Result.ErrorStage, task.Result.ErrorCode, lastErr,
-		formatTime(task.CreatedAt), formatTime(task.UpdatedAt), finished,
-	)
-	return err
+	return tx.Commit()
 }
 
 func (s *FileStore) GetTask(id string) (model.Task, error) {
@@ -648,7 +606,7 @@ const taskColumns = `
   ul_multipart_presigns, ul_multipart_parts, ul_media_id, ul_total_bytes, ul_uploaded_bytes, ul_progress, ul_speed,
   ul_status, ul_save_retry_count, ul_last_save_error,
   result_error_message, result_error_stage, result_error_code, result_last_error_at,
-  created_at, updated_at, finished_at`
+  created_at, updated_at, finished_at, COALESCE(source_bt_hash, ''), source_bt_file_index`
 
 func (s *FileStore) taskFromQuery(query string, args ...any) (model.Task, error) {
 	row := s.db.QueryRow(query, args...)
@@ -677,7 +635,7 @@ func scanTask(row scannable) (model.Task, error) {
 		&t.Upload.TotalBytes, &t.Upload.UploadedBytes, &t.Upload.Progress, &t.Upload.Speed,
 		&t.Upload.Status, &t.Upload.SaveRetryCount, &t.Upload.LastSaveError,
 		&t.Result.ErrorMessage, &t.Result.ErrorStage, &t.Result.ErrorCode, &lastErr,
-		&created, &updated, &finished,
+		&created, &updated, &finished, &t.Source.BTHash, &t.Source.BTFileIndex,
 	)
 	if err != nil {
 		return model.Task{}, err
@@ -742,6 +700,13 @@ func (s *FileStore) UpdateTask(id string, updater func(*model.Task) error) (mode
 }
 
 func upsertTaskTx(ctx context.Context, tx *sql.Tx, task model.Task) error {
+	conflict, err := conflictingBTTask(ctx, tx, task)
+	if err != nil {
+		return err
+	}
+	if conflict != "" {
+		return fmt.Errorf("%w: %s", ErrDuplicateBTTask, conflict)
+	}
 	var finished any
 	if task.FinishedAt != nil {
 		finished = formatTime(*task.FinishedAt)
@@ -766,7 +731,7 @@ func upsertTaskTx(ctx context.Context, tx *sql.Tx, task model.Task) error {
 		partsJSON = []byte("[]")
 	}
 
-	_, err := tx.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 INSERT INTO tasks(
   id, scan_session_id, scan_item_id, status, paused, retry_count, keep_local_file,
   source_type, source_path, source_raw_url, source_file_name, source_file_size,
@@ -777,7 +742,7 @@ INSERT INTO tasks(
   ul_multipart_presigns, ul_multipart_parts, ul_media_id, ul_total_bytes, ul_uploaded_bytes, ul_progress, ul_speed,
   ul_status, ul_save_retry_count, ul_last_save_error,
   result_error_message, result_error_stage, result_error_code, result_last_error_at,
-  created_at, updated_at, finished_at
+  created_at, updated_at, finished_at, source_bt_hash, source_bt_file_index
 ) VALUES (
   ?,?,?,?,?,?,?,
   ?,?,?,?,?,
@@ -788,7 +753,7 @@ INSERT INTO tasks(
   ?,?,?,?,?,?,?,
   ?,?,?,
   ?,?,?,?,
-  ?,?,?
+  ?,?,?,?,?
 )
 ON CONFLICT(id) DO UPDATE SET
   scan_session_id=excluded.scan_session_id, scan_item_id=excluded.scan_item_id, status=excluded.status,
@@ -810,7 +775,8 @@ ON CONFLICT(id) DO UPDATE SET
   ul_save_retry_count=excluded.ul_save_retry_count, ul_last_save_error=excluded.ul_last_save_error,
   result_error_message=excluded.result_error_message, result_error_stage=excluded.result_error_stage,
   result_error_code=excluded.result_error_code, result_last_error_at=excluded.result_last_error_at,
-  updated_at=excluded.updated_at, finished_at=excluded.finished_at`,
+  updated_at=excluded.updated_at, finished_at=excluded.finished_at,
+  source_bt_hash=excluded.source_bt_hash, source_bt_file_index=excluded.source_bt_file_index`,
 		task.ID, task.ScanSessionID, task.ScanItemID, string(task.Status), boolToInt(task.Paused), task.RetryCount, boolToInt(task.KeepLocalFile),
 		task.Source.Type, task.Source.Path, task.Source.RawURL, task.Source.FileName, task.Source.FileSize,
 		season, episode, boolToInt(task.Parsed.IsSpecial),
@@ -823,13 +789,17 @@ ON CONFLICT(id) DO UPDATE SET
 		task.Upload.TotalBytes, task.Upload.UploadedBytes, task.Upload.Progress, task.Upload.Speed,
 		task.Upload.Status, task.Upload.SaveRetryCount, task.Upload.LastSaveError,
 		task.Result.ErrorMessage, task.Result.ErrorStage, task.Result.ErrorCode, lastErr,
-		formatTime(task.CreatedAt), formatTime(task.UpdatedAt), finished,
+		formatTime(task.CreatedAt), formatTime(task.UpdatedAt), finished, strings.ToLower(task.Source.BTHash), task.Source.BTFileIndex,
 	)
 	return err
 }
 
-func (s *FileStore) ListTasks() ([]model.Task, error) {
-	rows, err := s.db.Query(`SELECT ` + taskColumns + ` FROM tasks ORDER BY created_at DESC`)
+func (s *FileStore) ListTasks() ([]model.Task, error) { return s.listTasks(false) }
+
+func (s *FileStore) ListBTTasks() ([]model.Task, error) { return s.listTasks(true) }
+
+func (s *FileStore) listTasks(btOnly bool) ([]model.Task, error) {
+	rows, err := s.db.Query(`SELECT `+taskColumns+` FROM tasks WHERE (? = 0 OR source_bt_hash <> '') ORDER BY created_at DESC`, boolToInt(btOnly))
 	if err != nil {
 		return nil, err
 	}
@@ -844,6 +814,17 @@ func (s *FileStore) ListTasks() ([]model.Task, error) {
 		tasks = append(tasks, t)
 	}
 	return tasks, rows.Err()
+}
+
+func (s *FileStore) DeleteTaskIfUnchanged(ctx context.Context, task model.Task) (bool, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	res, err := s.db.ExecContext(ctx, "DELETE FROM tasks WHERE id=? AND status=? AND retry_count=?", task.ID, task.Status, task.RetryCount)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
 }
 
 func (s *FileStore) DeleteTask(id string) error {

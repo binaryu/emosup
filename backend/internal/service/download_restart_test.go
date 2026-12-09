@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"emosup/backend/internal/client"
 	"emosup/backend/internal/model"
@@ -10,7 +11,40 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+// Equal lengths are not proof of identity; a changed origin must send a whole new file.
+func TestResumeNeverSplicesDifferentVersions(t *testing.T) {
+	ctx := context.Background()
+	for _, saved := range []string{"", `"old"`} {
+		t.Run("previous="+saved, func(t *testing.T) {
+			ts, task := prepareIntegrityTask(t, 8)
+			if err := os.WriteFile(task.Download.LocalPath, []byte("OLD!"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := ts.store.SetDownloadETag(ctx, task, saved); err != nil {
+				t.Fatal(err)
+			}
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if saved == "" && r.Header.Get("Range") != "" {
+					t.Error("unverified legacy bytes requested a range")
+				}
+				if r.Header.Get("If-Range") != saved {
+					t.Error("missing source version")
+				}
+				w.Header().Set("ETag", `"new"`)
+				http.ServeContent(w, r, "media", time.Time{}, bytes.NewReader([]byte("NEW!DATA")))
+			}))
+			defer s.Close()
+			err := NewDownloadExecutor(ts, nil, nil, nil).downloadSingle(ctx, task, client.OpenListAccess{}, model.DefaultAppConfig(), s.URL, task.Download.LocalPath)
+			got, readErr := os.ReadFile(task.Download.LocalPath)
+			if err != nil || readErr != nil || string(got) != "NEW!DATA" {
+				t.Fatalf("source generations mixed: %q %v %v", got, err, readErr)
+			}
+		})
+	}
+}
 
 func TestOversizedPartialRestartsOnlyOnFullResponse(t *testing.T) {
 	for _, ok := range []bool{true, false} {
@@ -37,6 +71,9 @@ func TestOversizedPartialRestartsOnlyOnFullResponse(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := fs.SaveTask(task); err != nil {
+				t.Fatal(err)
+			}
+			if err := fs.SetDownloadETag(context.Background(), task, `"old"`); err != nil {
 				t.Fatal(err)
 			}
 			e := NewDownloadExecutor(NewTaskService(fs), nil, nil, nil)

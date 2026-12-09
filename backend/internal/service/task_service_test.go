@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -331,7 +333,7 @@ func (c *stubOpenListClient) Login(context.Context, client.OpenListAccess) (stri
 	return "", nil
 }
 
-func TestSyncDownloadStatusTotalSelfCorrects(t *testing.T) {
+func TestSyncDownloadStatusUsesAuthoritativeTotal(t *testing.T) {
 	t.Parallel()
 
 	fileStore := newTaskTestStore(t)
@@ -347,25 +349,29 @@ func TestSyncDownloadStatusTotalSelfCorrects(t *testing.T) {
 	}
 	taskID := result.Created[0].TaskID
 
-	// Stale small total (9G): the real download (12G) exceeds it. The record
-	// must self-correct so the progress bar never shows done > total.
+	if _, err := taskService.PrepareTaskDownload(context.Background(), taskID); err != nil {
+		t.Fatal(err)
+	}
+	for _, sample := range []client.DownloadStatus{
+		{Status: "active", TotalLength: 4096, CompletedLength: 256},
+		{Status: "active", TotalLength: 512, CompletedLength: 256}, // correct downward, even below scan size
+		{Status: "active", TotalLength: 0, CompletedLength: 256},   // unknown, not 256/256
+	} {
+		task, err := taskService.SyncDownloadStatus(context.Background(), taskID, sample)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if task.Download.TotalBytes != sample.TotalLength || task.Download.CompletedBytes != sample.CompletedLength {
+			t.Fatalf("incorrect byte counts: %#v", task.Download)
+		}
+		if sample.TotalLength == 0 && task.Download.Progress != 0 {
+			t.Fatalf("unknown size must not report completion: %#v", task.Download)
+		}
+	}
 	if _, err := taskService.SyncDownloadStatus(context.Background(), taskID, client.DownloadStatus{
 		Status: "active", TotalLength: 9e9, CompletedLength: 12e9,
-	}); err != nil {
-		t.Fatalf("sync status: %v", err)
-	}
-	task, err := taskService.GetTask(context.Background(), taskID)
-	if err != nil {
-		t.Fatalf("get task: %v", err)
-	}
-	if task.Download.TotalBytes != 12e9 {
-		t.Fatalf("total = %d, want 12e9 (self-corrected to completed)", task.Download.TotalBytes)
-	}
-	if task.Download.CompletedBytes != 12e9 {
-		t.Fatalf("completed = %d, want 12e9", task.Download.CompletedBytes)
-	}
-	if task.Download.Progress > 100 {
-		t.Fatalf("progress %.1f exceeds 100", task.Download.Progress)
+	}); err == nil {
+		t.Fatal("must reject inconsistent counters, not inflate total to hide them")
 	}
 }
 
@@ -662,6 +668,23 @@ func TestCreateManualTasks(t *testing.T) {
 	fileStore := newTaskTestStore(t)
 	taskService := NewTaskService(fileStore)
 
+	cfg, err := fileStore.LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Local.Root = t.TempDir()
+	if err = fileStore.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	for path, size := range map[string]int{"TV/Show/Episode01.mkv": 102400, "Movies/Movie.mkv": 204800} {
+		p := filepath.Join(cfg.Local.Root, path)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, make([]byte, size), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	result, err := taskService.CreateManualTasks(context.Background(), CreateManualTasksRequest{
 		Source: "local",
 		Items: []CreateManualTaskItem{
@@ -713,4 +736,3 @@ func TestCreateManualTasks(t *testing.T) {
 		t.Fatalf("unexpected target snapshot for task 2: %#v", task2.Target)
 	}
 }
-

@@ -1,6 +1,6 @@
 <template>
-  <div class="browse-view">
-    <PageHeaderCard title="影片扫描" subtitle="浏览目录 → 勾选文件/文件夹 → 选择 TMDB → 开始扫描；或直接手动指定 ID 上传。">
+  <div class="browse-view page-stack">
+    <PageHeaderCard eyebrow="01 · 选择来源" title="影片扫描" subtitle="浏览目录 → 勾选文件/文件夹 → 选择 TMDB → 开始扫描；或直接手动指定 ID 上传。">
       <el-button
         type="warning"
         plain
@@ -49,63 +49,7 @@
               </p>
             </el-form-item>
 
-            <el-form-item label="搜索影片 (TMDB)">
-              <el-input
-                v-model="tmdbQuery"
-                placeholder="剧名 / 电影名"
-                clearable
-                @keyup.enter="doSearchTMDB"
-              >
-                <template #append>
-                  <el-button :loading="tmdbLoading" @click="doSearchTMDB">搜索</el-button>
-                </template>
-              </el-input>
-            </el-form-item>
-
-            <div v-if="tmdbResults.length > 0" class="tmdb-results">
-              <div
-                v-for="item in tmdbResults"
-                :key="`${item.media_type}-${item.tmdb_id}`"
-                :class="['tmdb-card', { selected: tmdbId === item.tmdb_id && videoType === item.media_type }]"
-                @click="selectTMDB(item)"
-              >
-                <div class="tmdb-poster">
-                  <img
-                    v-if="item.poster_path"
-                    :src="'https://image.tmdb.org/t/p/w92' + item.poster_path"
-                    :alt="item.title"
-                  />
-                  <div v-else class="tmdb-no-poster">—</div>
-                </div>
-                <div class="tmdb-info">
-                  <div class="tmdb-title">{{ item.title }}</div>
-                  <div class="tmdb-meta">
-                    <span>{{ item.year || '未知' }}</span>
-                    <el-tag size="small" effect="plain" :type="item.media_type === 'movie' ? 'warning' : ''">
-                      {{ item.media_type === 'movie' ? '电影' : '剧集' }}
-                    </el-tag>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <el-form-item label="TMDB ID">
-              <el-input-number
-                v-model="tmdbId"
-                :min="0"
-                style="width: 100%"
-                controls-position="right"
-                placeholder="也可手动填写"
-              />
-            </el-form-item>
-
-            <el-form-item label="类型">
-              <el-select v-model="videoType" clearable placeholder="自动" style="width: 100%">
-                <el-option label="自动" value="" />
-                <el-option label="剧集" value="tv" />
-                <el-option label="电影" value="movie" />
-              </el-select>
-            </el-form-item>
+            <TMDBPicker v-model:id="tmdbId" v-model:type="videoType" v-model:query="tmdbQuery" allow-auto />
 
             <div v-if="selectionSummary" class="selection-box">
               <div class="selection-title">当前选择</div>
@@ -243,8 +187,11 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import TMDBPicker from '@/components/TMDBPicker.vue'
+import { parseBrowseQuery, positiveTMDBId, requestGeneration, type TMDBType } from '@/utils/tmdb'
+import { scanLocation } from '@/utils/navigation'
 import { ElMessage } from 'element-plus'
 import type { TableInstance } from 'element-plus'
 
@@ -257,29 +204,55 @@ import { formatSizeInMB } from '@/utils/format'
 import { extractShowTitle, isVideoFile } from '@/utils/media'
 
 const router = useRouter()
+const route = useRoute()
+const browsePath = route.path
+const initial = parseBrowseQuery(route.query)
+const directoryGeneration = requestGeneration()
+let alive = true
+let syncingSelection = false
 const scanStore = useScanStore()
 const tableRef = ref<TableInstance>()
 const manualDialogRef = ref<InstanceType<typeof ManualUploadDialog>>()
 
-const source = ref<'openlist' | 'local'>('openlist')
+const source = ref<'openlist' | 'local'>(initial.source)
 const loading = ref(false)
-const currentPath = ref('/')
-const displayPath = ref('/')
-const tmdbId = ref<number | undefined>(undefined)
+const currentPath = ref(initial.path)
+const displayPath = ref(initial.path)
+const tmdbId = ref(initial.tmdb ? String(initial.tmdb) : '')
 const tmdbQuery = ref('')
-const videoType = ref('')
+const videoType = ref<TMDBType>(initial.type)
 const entries = ref<OpenListEntry[]>([])
 const selected = ref<OpenListEntry[]>([])
-const tmdbLoading = ref(false)
 const viewMode = ref<'table' | 'card'>(typeof window !== 'undefined' && window.innerWidth < 768 ? 'card' : 'table')
-const tmdbResults = ref<Array<{
-  tmdb_id: number
-  title: string
-  year: string
-  type: string
-  media_type?: string
-  poster_path: string
-}>>([])
+async function saveContext() {
+  if (!alive || route.path !== browsePath) return
+  await router.replace({ path: browsePath, query: { ...route.query, source: source.value, path: currentPath.value, tmdb: tmdbId.value || undefined, type: videoType.value } })
+}
+watch([tmdbId, videoType], () => { void saveContext() })
+watch(() => route.query, query => {
+  if (route.path !== browsePath) return
+  const context = parseBrowseQuery(query)
+  const changed = source.value !== context.source || currentPath.value !== context.path
+  source.value = context.source
+  currentPath.value = context.path
+  tmdbId.value = typeof query.tmdb === 'string' ? query.tmdb : ''
+  videoType.value = context.type
+  if (changed) {
+    clearSelection()
+    entries.value = []
+    displayPath.value = context.path
+    void loadEntries()
+  }
+})
+watch(viewMode, async () => { await syncTableSelection() }, { flush: 'pre' })
+async function syncTableSelection() {
+  syncingSelection = true
+  await nextTick()
+  tableRef.value?.clearSelection()
+  for (const row of selected.value) tableRef.value?.toggleRowSelection(row, true)
+  await nextTick()
+  syncingSelection = false
+}
 
 const pathSegments = computed(() => {
   const parts = displayPath.value.replace(/\/+$/, '').split('/').filter(Boolean)
@@ -307,8 +280,8 @@ const selectionSummary = computed(() => {
 
 const canScan = computed(() => {
   const hasTarget = selectedDirs.value.length > 0 || selectedVideos.value.length > 0 || currentPath.value !== ''
-  const hasTmdb = Number(tmdbId.value) > 0
-  return hasTarget && hasTmdb && !scanStore.loading
+  const hasTmdb = !!positiveTMDBId(tmdbId.value)
+  return hasTarget && hasTmdb && !loading.value && !scanStore.loading
 })
 
 const scanButtonLabel = computed(() => {
@@ -355,31 +328,39 @@ function switchSource(next: 'openlist' | 'local') {
   if (source.value === next) return
   source.value = next
   currentPath.value = '/'
-  selected.value = []
+  clearSelection()
+  entries.value = []
+  displayPath.value = '/'
+  void saveContext()
   loadEntries()
 }
 
 async function loadEntries(showLoading = true) {
+  const current = directoryGeneration.next()
+  const requestedSource = source.value
+  const requestedPath = currentPath.value
+  const valid = () => alive && current() && requestedSource === source.value && requestedPath === currentPath.value
   if (showLoading) loading.value = true
   try {
     const data = await parseApiResponse<{ path: string; items: OpenListEntry[] }>(
       await apiFetch(`${apiBase()}?path=${encodeURIComponent(currentPath.value)}`),
     )
+    if (!valid()) return
     displayPath.value = data.path
+    syncingSelection = true
     entries.value = data.items
-    selected.value = []
-    await nextTick()
-    tableRef.value?.clearSelection()
+    const paths = new Set(selected.value.map(row => row.path))
+    selected.value = data.items.filter(row => paths.has(row.path) && isSelectable(row))
+    await syncTableSelection()
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '加载失败')
+    if (valid()) ElMessage.error(error instanceof Error ? error.message : '加载失败')
   } finally {
-    if (showLoading) loading.value = false
+    if (valid() && showLoading) loading.value = false
   }
 }
 
 function enterDirectory(path: string) {
-  currentPath.value = path
-  loadEntries()
+  goTo(path)
   const title = extractShowTitle(path)
   if (title) {
     tmdbQuery.value = title
@@ -387,19 +368,22 @@ function enterDirectory(path: string) {
 }
 
 function goTo(path: string) {
+  clearSelection()
+  entries.value = []
   currentPath.value = path || '/'
+  displayPath.value = currentPath.value
+  void saveContext()
   loadEntries()
 }
 
 function goUp() {
   const parts = currentPath.value.replace(/\/$/, '').split('/')
   parts.pop()
-  currentPath.value = parts.join('/') || '/'
-  loadEntries()
+  goTo(parts.join('/') || '/')
 }
 
 function onSelectionChange(rows: OpenListEntry[]) {
-  selected.value = rows
+  if (!syncingSelection && viewMode.value === 'table') selected.value = rows.filter(isSelectable)
 }
 
 function onRowDblClick(row: OpenListEntry) {
@@ -410,43 +394,6 @@ function clearSelection() {
   selected.value = []
   tableRef.value?.clearSelection()
 }
-function selectTMDB(item: {
-  tmdb_id: number
-  title: string
-  year: string
-  type?: string
-  media_type?: string
-  poster_path: string
-}) {
-  tmdbId.value = item.tmdb_id
-  const mtype = item.media_type || item.type || ''
-  if (mtype === 'tv' || mtype === 'movie') {
-    videoType.value = mtype
-  }
-}
-
-async function doSearchTMDB() {
-  const query = tmdbQuery.value.trim()
-  if (!query || query.length < 2) {
-    tmdbResults.value = []
-    return
-  }
-  tmdbLoading.value = true
-  try {
-    const [tvResp, mvResp] = await Promise.all([
-      apiFetch(`/api/tmdb/search?query=${encodeURIComponent(query)}&type=tv`),
-      apiFetch(`/api/tmdb/search?query=${encodeURIComponent(query)}&type=movie`),
-    ])
-    const [tvData, mvData] = await Promise.all([tvResp.json(), mvResp.json()])
-    const tvResults = (tvData.success ? tvData.data : []).map((r: any) => ({ ...r, media_type: 'tv' }))
-    const mvResults = (mvData.success ? mvData.data : []).map((r: any) => ({ ...r, media_type: 'movie' }))
-    tmdbResults.value = [...tvResults, ...mvResults]
-  } catch {
-    tmdbResults.value = []
-  } finally {
-    tmdbLoading.value = false
-  }
-}
 
 /**
  * Unified scan entry:
@@ -454,11 +401,15 @@ async function doSearchTMDB() {
  * - If nothing selected → scan current directory.
  */
 async function startScan() {
-  if (!tmdbId.value || Number(tmdbId.value) <= 0) {
+  if (!positiveTMDBId(tmdbId.value)) {
     ElMessage.warning('请先搜索并选择影片，或手动填写 TMDB ID')
     return
   }
 
+  if (!canScan.value) return
+  await saveContext()
+  if (!alive || route.path !== browsePath || !canScan.value) return
+  const from = route.fullPath
   const targets = selected.value
     .filter((e) => e.is_dir || isVideoFile(e.name))
     .map((e) => e.path)
@@ -475,12 +426,12 @@ async function startScan() {
       source.value,
       filePaths,
     )
-    if (created) {
+    if (created && alive) {
       ElMessage.success(`扫描完成，共 ${created.total_count} 个视频`)
-      router.push('/scans')
+      router.push(scanLocation(created.id, from))
     }
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : '扫描失败')
+    if (alive) ElMessage.error(e instanceof Error ? e.message : '扫描失败')
   }
 }
 
@@ -500,6 +451,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  alive = false
+  directoryGeneration.invalidate()
   window.removeEventListener('resize', syncViewMode)
 })
 </script>

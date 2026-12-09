@@ -1,214 +1,131 @@
 <template>
-  <div class="cache-view">
-    <PageHeaderCard
-      title="缓存管理"
-      subtitle="管理下载缓存目录中的本地文件：清理孤儿文件、已删除任务残留与临时分片。"
-    >
-      <el-button :loading="cacheStore.loading" @click="load" class="tool-btn">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-        <span class="btn-label">刷新</span>
-      </el-button>
-      <el-button type="warning" plain :disabled="!orphanRows.length" class="tool-btn" @click="selectOrphans">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
-        <span class="btn-label">全选未引用 ({{ orphanRows.length }})</span>
-      </el-button>
-      <el-button type="danger" :disabled="!selectedPaths.length" :loading="cacheStore.loading" class="tool-btn" @click="deleteSelected">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
-        <span class="btn-label">删除选中 ({{ selectedPaths.length }})</span>
-      </el-button>
+  <div class="cache-view page-stack">
+    <PageHeaderCard eyebrow="管理 · 本地文件" title="缓存管理" subtitle="只清理不再使用的下载缓存。BT 做种目录和等待上传的文件受保护。">
+      <el-button :loading="cacheStore.refreshing" :disabled="busy" @click="load">刷新</el-button>
+      <el-button :disabled="busy || !orphanRows.length" @click="selectOrphans">选择未引用文件</el-button>
+      <el-button type="danger" plain :disabled="busy || !selectedPaths.length" :loading="busy" @click="deleteSelected">删除所选（{{ selectedPaths.length }}）</el-button>
     </PageHeaderCard>
-
-    <el-alert
-      v-if="cacheStore.result"
-      class="runtime-alert"
-      :title="`缓存目录：${cacheStore.result.dir}`"
-      type="info"
-      :closable="false"
-      show-icon
-    >
-      <template #default>
-        <span>
-          共 {{ cacheStore.result.entries.length }} 个文件 · {{ formatBytes(cacheStore.result.total_size) }} ·
-          未引用 {{ cacheStore.result.orphan_count }} 个
-          <template v-if="cacheStore.result.active_ref_count">· 使用中 {{ cacheStore.result.active_ref_count }} 个</template>
-        </span>
-      </template>
-    </el-alert>
-
-    <el-card class="queue-card" :body-style="{ padding: '0' }">
-      <el-table
-        ref="tableRef"
-        :data="cacheStore.result?.entries ?? []"
-        row-key="path"
-        stripe
-        class="task-table"
-        @selection-change="onSelectionChange"
-      >
-        <el-table-column type="selection" width="42" :selectable="(row: CacheEntry) => !isActiveRef(row)" />
-        <el-table-column label="文件名" min-width="260" show-overflow-tooltip>
-          <template #default="{ row }">
-            <div class="task-target">
-              <span class="file-name">{{ row.name }}</span>
-              <span class="task-meta">
-                <el-tag v-if="row.is_temp" type="info" size="small" effect="plain">临时分片</el-tag>
-                <el-tag v-if="row.keep_local_file" type="warning" size="small" effect="plain">保留</el-tag>
-              </span>
-            </div>
-          </template>
+    <el-alert v-if="loadError" :title="loadError" type="warning" :closable="false" />
+    <div v-if="cacheStore.result" class="cache-summary">
+      <span>目录 <code>{{ cacheStore.result.dir }}</code></span>
+      <span>{{ cacheStore.result.entries.length }} 个文件 · {{ formatBytes(cacheStore.result.total_size) }} · 未引用 {{ cacheStore.result.orphan_count }} 个</span>
+      <span v-if="cacheStore.updatedAt">上次读取 {{ formatTime(cacheStore.updatedAt) }}</span>
+    </div>
+    <div v-if="focusedPath" class="page-toolbar">
+      <span>正在定位关联文件</span><el-button link type="primary" @click="router.replace('/cache')">查看全部缓存</el-button>
+    </div>
+    <el-card :body-style="{ padding: '0' }">
+      <el-table v-if="!isMobile" ref="tableRef" :data="entries" row-key="path" stripe @select="onSelection" @select-all="onSelection">
+        <el-table-column type="selection" width="44" :selectable="(row: CacheEntry) => !busy && !isActiveRef(row)" />
+        <el-table-column label="文件" min-width="240">
+          <template #default="{ row }"><div class="file-name">{{ row.name }}</div><code class="cache-path">{{ row.path }}</code><div class="cache-tags"><el-tag v-if="row.is_temp" size="small" type="info">临时分片</el-tag><el-tag v-if="row.keep_local_file" size="small" type="warning">保留文件</el-tag></div></template>
         </el-table-column>
-        <el-table-column label="大小" width="120" align="right">
-          <template #default="{ row }">{{ formatBytes(row.size) }}</template>
+        <el-table-column label="大小" width="110"><template #default="{ row }">{{ formatBytes(row.size) }}</template></el-table-column>
+        <el-table-column label="引用状态" width="140"><template #default="{ row }"><el-tag :type="isActiveRef(row) ? 'warning' : row.referenced ? 'primary' : 'info'">{{ referenceLabel(row) }}</el-tag></template></el-table-column>
+        <el-table-column label="关联任务" min-width="200">
+          <template #default="{ row }"><div v-if="row.task_id" class="cache-reference"><router-link class="page-link" :to="taskLink(row)">{{ row.task_file_name || row.task_id }}</router-link><StatusTag v-if="row.task_status" :status="row.task_status" /></div><span v-else>—</span></template>
         </el-table-column>
-        <el-table-column label="修改时间" width="170">
-          <template #default="{ row }">{{ formatTime(row.modified_at) }}</template>
-        </el-table-column>
-        <el-table-column label="引用状态" width="150">
-          <template #default="{ row }">
-            <el-tag v-if="isActiveRef(row)" type="danger" size="small" effect="plain">使用中</el-tag>
-            <el-tag v-else-if="row.referenced" type="primary" size="small" effect="plain">任务引用</el-tag>
-            <el-tag v-else type="info" size="small" effect="plain">未引用</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column label="关联任务" min-width="200" show-overflow-tooltip>
-          <template #default="{ row }">
-            <template v-if="row.referenced">
-              <div class="task-meta">
-                <span class="task-id">{{ row.task_id }}</span>
-                <span class="task-status">{{ statusLabel(row.task_status) }}</span>
-              </div>
-              <div class="task-ep">{{ row.task_file_name }}</div>
-            </template>
-            <span v-else class="muted-text">-</span>
-          </template>
-        </el-table-column>
+        <el-table-column label="修改时间" width="170"><template #default="{ row }">{{ formatTime(row.modified_at) }}</template></el-table-column>
+        <template #empty>{{ emptyMessage }}</template>
       </el-table>
-      <el-empty v-if="!cacheStore.result?.entries.length" description="缓存目录为空" style="padding: 48px 0" />
+      <div v-else class="cache-cards">
+        <el-empty v-if="!entries.length" :description="emptyMessage" />
+        <article v-for="row in entries" :key="row.path" class="cache-card">
+          <div class="cache-card__heading"><el-checkbox :model-value="selectedPaths.includes(row.path)" :disabled="busy || isActiveRef(row)" :aria-label="`选择缓存 ${row.name}`" @change="toggle(row.path)" /><strong>{{ row.name }}</strong></div>
+          <code class="cache-path">{{ row.path }}</code>
+          <div class="cache-tags"><span>{{ formatBytes(row.size) }}</span><el-tag :type="isActiveRef(row) ? 'warning' : 'info'" size="small">{{ referenceLabel(row) }}</el-tag><el-tag v-if="row.keep_local_file" size="small" type="warning">保留文件</el-tag></div>
+          <router-link v-if="row.task_id" class="page-link" :to="taskLink(row)">查看关联任务 · {{ row.task_file_name || row.task_id }}</router-link>
+          <StatusTag v-if="row.task_status" :status="row.task_status" />
+          <span class="cache-time">{{ formatTime(row.modified_at) }}</span>
+        </article>
+      </div>
     </el-card>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import type { TableInstance } from 'element-plus'
-
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox, type TableInstance } from 'element-plus'
 import PageHeaderCard from '@/components/PageHeaderCard.vue'
+import StatusTag from '@/components/StatusTag.vue'
 import { useCacheStore } from '@/stores/cache'
 import type { CacheEntry } from '@/types/api'
+import { needsLocalFile } from '@/utils/task'
+import { taskDetailLocation } from '@/utils/navigation'
 import { formatBytes, formatTime } from '@/utils/format'
 
 const cacheStore = useCacheStore()
-
-const tableRef = ref<TableInstance | null>(null)
-const selectedRows = ref<CacheEntry[]>([])
-
-const selectedPaths = computed(() => selectedRows.value.map((r) => r.path))
-const orphanRows = computed(() =>
-  (cacheStore.result?.entries ?? []).filter((r) => !r.referenced && !isActiveRef(r)),
-)
-
-function isActiveRef(row: CacheEntry) {
-  return row.referenced && ['downloading', 'uploading', 'saving'].includes(row.task_status ?? '')
-}
-
-function statusLabel(status?: string) {
-  const labels: Record<string, string> = {
-    queued: '排队中',
-    downloading: '下载中',
-    download_completed: '下载完成',
-    upload_pending: '待上传',
-    uploading: '上传中',
-    saving: '保存中',
-    completed: '已完成',
-    download_failed: '下载失败',
-    upload_failed: '上传失败',
-    canceled: '已取消',
-  }
-  return labels[status ?? ''] ?? status ?? '-'
-}
-
-function onSelectionChange(rows: CacheEntry[]) {
-  selectedRows.value = rows
-}
-
-function selectOrphans() {
-  const table = tableRef.value
-  if (!table) return
-  nextTick(() => {
-    for (const row of orphanRows.value) {
-      table.toggleRowSelection(row, true)
-    }
-  })
-}
-
+const route = useRoute()
+const router = useRouter()
+const focusedPath = computed(() => typeof route.query.file === 'string' ? route.query.file : '')
+const entries = computed(() => (cacheStore.result?.entries ?? []).filter(row => !focusedPath.value || row.path === focusedPath.value))
+const isMobile = ref(window.innerWidth < 768)
+const tableRef = ref<TableInstance>()
+const selectedPaths = ref<string[]>([])
+const busy = ref(false)
+const loadError = ref('')
+let alive = true
+const orphanRows = computed(() => entries.value.filter(row => !row.referenced && !isActiveRef(row)))
+const emptyMessage = computed(() => cacheStore.refreshing ? '正在读取缓存…' : focusedPath.value ? '关联文件已不在缓存中，可查看全部缓存' : '缓存目录为空')
+function isActiveRef(row: CacheEntry) { return row.referenced && needsLocalFile(row.task_status || '') }
+function referenceLabel(row: CacheEntry) { return isActiveRef(row) ? '任务需要此文件' : row.referenced ? '历史任务引用' : '未引用' }
+function taskLink(row: CacheEntry) { return taskDetailLocation(row.task_id!, `/cache?${new URLSearchParams({ file: row.path })}`) }
+function resize() { isMobile.value = window.innerWidth < 768 }
+function onSelection(rows: CacheEntry[]) { selectedPaths.value = rows.filter(row => !isActiveRef(row)).map(row => row.path) }
+function toggle(path: string) { selectedPaths.value = selectedPaths.value.includes(path) ? selectedPaths.value.filter(value => value !== path) : [...selectedPaths.value, path] }
+function selectOrphans() { selectedPaths.value = orphanRows.value.map(row => row.path) }
+watch(entries, () => {
+  const allowed = new Set(entries.value.filter(row => !isActiveRef(row)).map(row => row.path))
+  selectedPaths.value = selectedPaths.value.filter(path => allowed.has(path))
+})
+watch([entries, selectedPaths, isMobile], () => {
+  void nextTick(() => { for (const row of entries.value) tableRef.value?.toggleRowSelection(row, selectedPaths.value.includes(row.path)) })
+})
 async function deleteSelected() {
-  const rows = selectedRows.value.filter((r) => !isActiveRef(r))
-  if (!rows.length) {
-    ElMessage.warning('请先勾选要删除的文件（使用中的文件不可删除）')
-    return
-  }
-  const size = rows.reduce((sum, r) => sum + r.size, 0)
+  if (busy.value || !selectedPaths.value.length) return
+  busy.value = true
   try {
-    await ElMessageBox.confirm(
-      `确定删除选中的 ${rows.length} 个文件（${formatBytes(size)}）？\n未引用的为缓存残留，删除后不可恢复。`,
-      '删除缓存文件',
-      {
-        confirmButtonText: '删除',
-        cancelButtonText: '取消',
-        type: 'warning',
-      },
-    )
-  } catch {
-    return
-  }
-
-  const { deleted, failed } = await cacheStore.deletePaths(rows.map((r) => r.path))
-  if (deleted.length) {
-    ElMessage.success(`已删除 ${deleted.length} 个文件`)
-  }
-  if (Object.keys(failed).length) {
-    ElMessage.error(`删除失败 ${Object.keys(failed).length} 个：${Object.values(failed)[0]}`)
-  }
-  selectedRows.value = []
-  await load()
-}
-
-async function load() {
-  try {
+    // Re-read dependencies before confirmation; the backend rechecks again at deletion.
     await cacheStore.fetchCache()
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '加载缓存失败')
-  }
+    if (!alive) return
+    const chosen = new Set(selectedPaths.value)
+    const rows = entries.value.filter(row => chosen.has(row.path) && !isActiveRef(row))
+    if (!rows.length) { ElMessage.warning('文件状态已变化，当前没有可删除文件'); return }
+    const retained = rows.filter(row => row.keep_local_file).length
+    try {
+      await ElMessageBox.confirm(`删除 ${rows.length} 个缓存文件（${formatBytes(rows.reduce((sum, row) => sum + row.size, 0))}）？此操作不可恢复。${retained ? `其中 ${retained} 个标记为保留，本次明确删除仍会清理这些普通缓存文件。` : ''}`, '删除缓存文件', { type: 'warning', confirmButtonText: '删除文件', cancelButtonText: '取消' })
+    } catch { return }
+    if (!alive) return
+    const { deleted, failed } = await cacheStore.deletePaths(rows.map(row => row.path))
+    if (!alive) return
+    selectedPaths.value = Object.keys(failed)
+    if (deleted.length) ElMessage.success(`已删除 ${deleted.length} 个文件`)
+    if (Object.keys(failed).length) ElMessage.warning(`未删除 ${Object.keys(failed).length} 个：${Object.values(failed)[0]}`)
+    await load()
+  } catch (error) { if (alive) ElMessage.error(error instanceof Error ? error.message : '清理失败') }
+  finally { busy.value = false }
 }
-
-onMounted(load)
+async function load() {
+  try { await cacheStore.fetchCache(); if (alive) loadError.value = '' }
+  catch (error) { if (alive) loadError.value = error instanceof Error ? error.message : '读取失败，请刷新后重试' }
+}
+function visibility() { if (!document.hidden && !busy.value) void load() }
+onMounted(() => { void load(); window.addEventListener('resize', resize); document.addEventListener('visibilitychange', visibility) })
+onUnmounted(() => { alive = false; window.removeEventListener('resize', resize); document.removeEventListener('visibilitychange', visibility) })
 </script>
 
 <style scoped>
-.tool-btn {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-.btn-label {
-  margin-left: 6px;
-}
-.task-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 2px;
-}
-.task-id {
-  font-size: 12px;
-  color: var(--text-subtle, #909399);
-}
-.task-status {
-  font-size: 12px;
-  color: var(--el-color-primary);
-}
-.task-ep {
-  font-size: 12px;
-  color: var(--text-subtle, #909399);
-}
+.cache-summary { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; color: var(--text-subtle); font-size: 12px; }
+.cache-summary code { overflow-wrap: anywhere; }
+.file-name { font-weight: 600; line-height: 1.6; overflow-wrap: anywhere; }
+.cache-path { display: block; font-size: 11px; color: var(--text-subtle); overflow-wrap: anywhere; line-height: 1.5; }
+.cache-tags { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 5px; font-size: 12px; }
+.cache-reference { display: flex; align-items: flex-start; flex-direction: column; gap: 6px; overflow-wrap: anywhere; }
+.cache-cards { padding: 12px; display: grid; gap: 12px; }
+.cache-card { display: grid; gap: 10px; padding: 14px; border: 1px solid var(--line-soft); border-radius: 12px; }
+.cache-card__heading { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.cache-card__heading strong { overflow-wrap: anywhere; font-size: 14px; }
+.cache-time { font-size: 11px; color: var(--text-subtle); }
+.cache-card :deep(.status-tag) { justify-self: start; }
 </style>

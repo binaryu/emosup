@@ -37,6 +37,8 @@ const defaultConfig: AppConfig = {
     username: '',
     password: '',
     save_path: '',
+    remote_root: '',
+    local_root: '',
   },
   worker: {
     poll_interval_seconds: 5,
@@ -93,6 +95,10 @@ export const useConfigStore = defineStore('config', {
       }
     },
     async saveConfig() {
+      const qb = this.config.qbittorrent
+      if (Boolean(qb.remote_root.trim()) !== Boolean(qb.local_root.trim())) {
+        throw new Error('qBittorrent 远端路径前缀与本机映射目录须成对填写')
+      }
       this.loading = true
       try {
         const data = await apiSend<AppConfig>('/api/config', 'PUT', this.config)

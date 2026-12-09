@@ -1,10 +1,11 @@
 <template>
   <section class="glass-panel header-card">
-    <div>
+    <div class="header-copy">
+      <p v-if="eyebrow" class="header-eyebrow">{{ eyebrow }}</p>
       <h1 class="page-title">{{ title }}</h1>
-      <p class="page-subtitle">{{ subtitle }}</p>
+      <p v-if="subtitle" class="page-subtitle">{{ subtitle }}</p>
     </div>
-    <div class="header-extra">
+    <div v-if="$slots.default" class="header-extra">
       <slot />
     </div>
   </section>
@@ -14,6 +15,7 @@
 defineProps<{
   title: string
   subtitle: string
+  eyebrow?: string
 }>()
 </script>
 
@@ -21,32 +23,68 @@ defineProps<{
 .header-card {
   display: flex;
   justify-content: space-between;
-  gap: 20px;
+  gap: 16px;
   align-items: center;
-  padding: 20px 24px;
-  background: var(--bg-panel);
-  border: 1px solid var(--line-soft);
-  border-radius: 14px;
-  box-shadow: var(--shadow-sm);
+  padding: 16px;
+  min-width: 0;
+}
+
+.header-copy {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.header-eyebrow {
+  margin: 0 0 4px;
+  color: var(--text-subtle);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
 }
 
 .header-extra {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 16px;
   flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.header-extra :deep(.el-button + .el-button) {
+  margin-left: 0;
 }
 
 @media (max-width: 768px) {
   .header-card {
     flex-direction: column;
     align-items: stretch;
-    padding: 16px 18px;
-    gap: 14px;
   }
   .header-extra {
     width: 100%;
     justify-content: flex-start;
+  }
+
+  .header-extra > :deep(*) {
+    min-width: 0;
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .header-extra :deep(.el-button) {
+    flex-wrap: nowrap;
+    height: auto;
+    min-height: 40px;
+    max-width: 100%;
+    white-space: normal;
+  }
+
+  .header-extra :deep(.el-button > span) {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.5;
   }
 }
 </style>

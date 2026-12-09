@@ -11,6 +11,11 @@ const props = defineProps<{
 
 const statusLabelMap: Record<string, string> = {
   completed: '已完成',
+  complete: '已完成',
+  active: '传输中',
+  starting: '准备中',
+  error: '错误',
+  removed: '已移除',
   matched: '已匹配',
   unmatched: '未匹配',
   ambiguous: '待确认',
@@ -35,10 +40,10 @@ const labelText = computed(() => {
 })
 
 const tagType = computed(() => {
-  if (['completed', 'matched'].includes(props.status)) return 'success'
+  if (['completed', 'complete', 'matched'].includes(props.status)) return 'success'
   if (['queued', 'download_completed', 'upload_pending', 'saving', 'pending', 'uploaded', 'unmatched', 'ambiguous'].includes(props.status)) return 'warning'
-  if (['download_failed', 'upload_failed', 'canceled', 'invalid', 'failed'].includes(props.status)) return 'danger'
-  if (['downloading', 'uploading', 'processing'].includes(props.status)) return 'primary'
+  if (['download_failed', 'upload_failed', 'canceled', 'invalid', 'failed', 'error', 'removed'].includes(props.status)) return 'danger'
+  if (['downloading', 'uploading', 'processing', 'active', 'starting'].includes(props.status)) return 'primary'
   return 'info'
 })
 </script>

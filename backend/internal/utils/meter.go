@@ -38,18 +38,18 @@ func (m *ThroughputMeter) Sample(now time.Time) float64 {
 
 	if m.last.IsZero() {
 		m.last = now
+		m.window = 0 // Pre-baseline bytes have no measured interval.
 		m.ema = 0
 		return 0
 	}
 
 	dt := now.Sub(m.last).Seconds()
-	bytes := m.window
-	m.window = 0
-	m.last = now
-
 	if dt <= 0 {
 		return m.ema
 	}
+	bytes := m.window
+	m.window = 0
+	m.last = now
 	if bytes == 0 {
 		// No traffic is not congestion; don't feed a fictitious drop to AIMD.
 		m.ema = 0

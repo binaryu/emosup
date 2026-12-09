@@ -29,9 +29,11 @@ type RouterDependencies struct {
 }
 
 func NewRouter(deps RouterDependencies) *gin.Engine {
-	router := gin.Default()
+	router := gin.New()
+	router.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipQueryString: true}), gin.Recovery())
 
 	router.Use(func(c *gin.Context) {
+		c.Header("Referrer-Policy", "no-referrer")
 		c.Header("Access-Control-Allow-Origin", "*")
 		c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization")

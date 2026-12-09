@@ -13,7 +13,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -21,7 +20,6 @@ import (
 	"sync"
 	"time"
 
-	"emosup/backend/internal/store"
 	"emosup/backend/internal/version"
 )
 
@@ -47,7 +45,8 @@ type UpgradeCheck struct {
 }
 
 type UpgradeResult struct {
-	Version string `json:"version"`
+	Version    string `json:"version"`
+	executable string
 }
 
 // UpgradeStatus is the live state of a background upgrade, exposed via
@@ -61,19 +60,32 @@ type UpgradeStatus struct {
 	Success bool   `json:"success"`
 }
 
-// ExitCodeRestart is returned when the upgrade succeeded and the process
-// should be restarted; systemd units with Restart=on-failure use it to bring
-// the service back automatically.
-const ExitCodeRestart = 42
-
 type UpgradeService struct {
-	store      *store.FileStore
+	restart    chan<- string
 	statusMu   sync.Mutex
 	lastStatus UpgradeStatus
+	stopping   bool
+	cancel     context.CancelFunc
+	done       chan struct{}
 }
 
-func NewUpgradeService(store *store.FileStore) *UpgradeService {
-	return &UpgradeService{store: store}
+// restart is the application's buffered handoff to its normal shutdown path.
+func NewUpgradeService(restart chan<- string) *UpgradeService {
+	return &UpgradeService{restart: restart}
+}
+
+// Stop cancels network I/O, but joins an installation already publishing files.
+func (s *UpgradeService) Stop() {
+	s.statusMu.Lock()
+	s.stopping = true
+	done := s.done
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.statusMu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 func (s *UpgradeService) repo() string {
@@ -128,7 +140,7 @@ func (s *UpgradeService) Check(ctx context.Context) (*UpgradeCheck, error) {
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "emosup-upgrade/"+version.Version)
 
-	resp, err := newHTTPClient(15*time.Second).Do(req)
+	resp, err := newHTTPClient(15 * time.Second).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("检查更新失败: %w", err)
 	}
@@ -185,11 +197,21 @@ func compareVersions(a, b string) int {
 func (s *UpgradeService) Start() error {
 	s.statusMu.Lock()
 	defer s.statusMu.Unlock()
-	if s.lastStatus.Running {
+	if s.stopping || s.restart == nil {
+		return errors.New("服务未就绪或正在关闭，无法升级")
+	}
+	if s.lastStatus.Running || s.lastStatus.Success {
 		return errors.New("升级已在进行中，请稍候")
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	done := make(chan struct{})
+	s.cancel, s.done = cancel, done
 	s.lastStatus = UpgradeStatus{Running: true, Stage: "checking"}
-	go s.runAsync()
+	go func() {
+		defer close(done)
+		defer cancel()
+		s.runAsync(ctx)
+	}()
 	return nil
 }
 
@@ -206,10 +228,7 @@ func (s *UpgradeService) setStage(stage string) {
 	s.statusMu.Unlock()
 }
 
-func (s *UpgradeService) runAsync() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-	defer cancel()
-
+func (s *UpgradeService) runAsync(ctx context.Context) {
 	result, err := s.run(ctx)
 
 	s.statusMu.Lock()
@@ -218,21 +237,15 @@ func (s *UpgradeService) runAsync() {
 		s.lastStatus.Error = err.Error()
 		s.lastStatus.Success = false
 		s.statusMu.Unlock()
-		log.Printf("upgrade failed: %v", err)
+		log.Printf("upgrade: failed: %v", err)
 		return
 	}
 	s.lastStatus.Success = true
 	s.lastStatus.Version = result.Version
 	s.statusMu.Unlock()
 
-	log.Printf("upgrade to %s complete, exiting for restart", result.Version)
-	// The new files are already in place; exit shortly so the response has
-	// been flushed. Non-zero exit triggers systemd Restart=on-failure; the
-	// detached restart script covers units without that policy.
-	go func() {
-		time.Sleep(1500 * time.Millisecond)
-		os.Exit(ExitCodeRestart)
-	}()
+	log.Printf("upgrade: v%s installed, requesting graceful restart", result.Version)
+	s.restart <- result.executable
 }
 
 // run downloads the release for the current platform, verifies its checksum,
@@ -258,7 +271,10 @@ func (s *UpgradeService) run(ctx context.Context) (*UpgradeResult, error) {
 		return nil, fmt.Errorf("当前已是最新版本 (%s)", check.Latest)
 	}
 
-	s.setStage("downloading")
+	s.statusMu.Lock()
+	s.lastStatus.Stage = "downloading"
+	s.lastStatus.Version = check.Latest
+	s.statusMu.Unlock()
 	tmpDir, err := os.MkdirTemp("", "emosup-upgrade-*")
 	if err != nil {
 		return nil, fmt.Errorf("创建临时目录失败: %w", err)
@@ -287,17 +303,15 @@ func (s *UpgradeService) run(ctx context.Context) (*UpgradeResult, error) {
 		return nil, fmt.Errorf("解压升级包失败: %w", err)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := swapInstall(installDir, extracted, check.Latest, s.frontendDir(installDir)); err != nil {
 		return nil, err
 	}
 
 	s.setStage("restarting")
-	if err := scheduleRestart(installDir, os.Getpid()); err != nil {
-		return nil, fmt.Errorf("升级文件已替换，但启动重启脚本失败: %w", err)
-	}
-
-	log.Printf("upgrade: %s → v%s installed at %s, restart scheduled", version.Version, check.Latest, installDir)
-	return &UpgradeResult{Version: check.Latest}, nil
+	return &UpgradeResult{Version: check.Latest, executable: filepath.Join(installDir, "emosup-server")}, nil
 }
 
 func (s *UpgradeService) frontendDir(installDir string) string {
@@ -460,90 +474,27 @@ func extractTarGz(archivePath, parentDir string) (string, error) {
 	return root, nil
 }
 
-// swapInstall replaces program files while preserving data/ and emosup.env.
-func swapInstall(installDir, extracted, newVersion, frontendDir string) error {
-	// 1. Move data aside (same filesystem → instant, no cross-device copy).
-	dataPath := filepath.Join(installDir, "data")
-	dataBackup := filepath.Join(installDir, ".upgrade-data-bak")
-	if dirExists(dataPath) {
-		if err := os.Rename(dataPath, dataBackup); err != nil {
-			return fmt.Errorf("备份 data/ 失败: %w", err)
-		}
+// swapInstall stages all replacements first. Never rename or copy a live SQLite
+// directory. Only paths owned by the release are published; an existing binary
+// remains executable while it is replaced. Keep old hashed assets for open tabs.
+func swapInstall(installDir, extracted, newVersion, frontendDir string) (err error) {
+	srcFrontend := filepath.Join(extracted, "frontend")
+	if !isFrontendBuildDir(srcFrontend) {
+		return errors.New("升级包缺少完整的前端目录")
 	}
-
-	// 2. Wipe everything except the data backup and the env file.
-	entries, err := os.ReadDir(installDir)
-	if err != nil {
-		return err
+	type replacement struct {
+		dst, stage string
+		hadOld     bool
 	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if name == ".upgrade-data-bak" || name == "emosup.env" {
-			continue
+	var files []replacement
+	var temporary []string
+	defer func() {
+		for _, dir := range temporary {
+			_ = os.RemoveAll(dir)
 		}
-		if err := os.RemoveAll(filepath.Join(installDir, name)); err != nil {
-			return fmt.Errorf("清理安装目录失败: %w", err)
-		}
-	}
-
-	// 3. Copy the new tree in.
-	if err := copyTree(extracted, installDir); err != nil {
-		return fmt.Errorf("写入新版本文件失败: %w", err)
-	}
-
-	// 4. Restore data (replace the empty data/ shipped in the tarball).
-	_ = os.RemoveAll(dataPath)
-	if dirExists(dataBackup) {
-		if err := os.Rename(dataBackup, dataPath); err != nil {
-			return fmt.Errorf("恢复 data/ 失败: %w", err)
-		}
-	}
-
-	// 5. Custom frontend dir (e.g. EMOSUP_FRONTEND_DIST) gets the new assets too.
-	if strings.TrimSpace(frontendDir) != "" && filepath.Clean(frontendDir) != filepath.Join(installDir, "frontend") {
-		srcFrontend := filepath.Join(installDir, "frontend")
-		if isFrontendBuildDir(srcFrontend) {
-			if err := os.MkdirAll(frontendDir, 0o755); err != nil {
-				return err
-			}
-			if err := replaceDirContents(frontendDir, srcFrontend); err != nil {
-				return fmt.Errorf("更新自定义前端目录失败: %w", err)
-			}
-		}
-	}
-
-	// 6. Record the version.
-	if err := os.WriteFile(filepath.Join(installDir, "VERSION"), []byte("v"+newVersion+"\n"), 0o644); err != nil {
-		log.Printf("upgrade: 写入 VERSION 失败: %v", err)
-	}
-
-	if err := os.Chmod(filepath.Join(installDir, "emosup-server"), 0o755); err != nil {
-		return fmt.Errorf("设置可执行权限失败: %w", err)
-	}
-	return nil
-}
-
-func copyTree(src, dst string) error {
-	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(src, path)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dst, rel)
-		if d.IsDir() {
-			return os.MkdirAll(target, 0o755)
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			link, err := os.Readlink(path)
-			if err != nil {
-				return err
-			}
-			return os.Symlink(link, target)
-		}
-		in, err := os.Open(path)
+	}()
+	stage := func(src, dst string, mode os.FileMode) error {
+		in, err := os.Open(src)
 		if err != nil {
 			return err
 		}
@@ -552,29 +503,108 @@ func copyTree(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
+		if !info.Mode().IsRegular() || info.Size() == 0 {
+			return fmt.Errorf("升级文件无效: %s", src)
+		}
+		dir := filepath.Dir(dst)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return err
+		}
+		tmp, err := os.MkdirTemp(dir, ".emosup-update-")
 		if err != nil {
 			return err
 		}
-		if _, err := io.Copy(out, in); err != nil {
-			out.Close()
+		temporary = append(temporary, tmp)
+		entry := replacement{dst: dst, stage: tmp}
+		if fi, err := os.Lstat(dst); err == nil {
+			if !fi.Mode().IsRegular() {
+				return fmt.Errorf("安装目标不是常规文件: %s", dst)
+			}
+			if err := os.Link(dst, filepath.Join(tmp, "old")); err != nil {
+				return err
+			}
+			entry.hadOld = true
+		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		return out.Close()
-	})
-}
+		out, err := os.OpenFile(filepath.Join(tmp, "new"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(out, in)
+		if err := errors.Join(err, out.Close()); err != nil {
+			return err
+		}
+		files = append(files, entry)
+		return nil
+	}
 
-func replaceDirContents(dir, src string) error {
-	entries, err := os.ReadDir(dir)
+	assets, err := os.ReadDir(filepath.Join(srcFrontend, "assets"))
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+	if len(assets) == 0 {
+		return errors.New("升级包没有前端资源")
+	}
+	frontends := []string{filepath.Join(installDir, "frontend")}
+	if frontendDir != "" && absPath(frontendDir) != absPath(frontends[0]) {
+		frontends = append(frontends, frontendDir)
+	}
+	for _, dst := range frontends {
+		assetDir := filepath.Join(dst, "assets")
+		for _, dir := range []string{dst, assetDir} {
+			if info, err := os.Lstat(dir); err == nil && !info.IsDir() {
+				return fmt.Errorf("前端安装目标不是目录: %s", dir)
+			}
+		}
+		for _, a := range assets {
+			if !a.Type().IsRegular() {
+				return fmt.Errorf("无效的前端资源: %s", a.Name())
+			}
+			if err := stage(filepath.Join(srcFrontend, "assets", a.Name()), filepath.Join(assetDir, a.Name()), 0644); err != nil {
+				return err
+			}
+		}
+		if err := stage(filepath.Join(srcFrontend, "index.html"), filepath.Join(dst, "index.html"), 0644); err != nil {
 			return err
 		}
 	}
-	return copyTree(src, dir)
+	for _, name := range []string{"config.example.json", "emosup.service", "install.sh", "README.txt"} {
+		src := filepath.Join(extracted, name)
+		if _, err := os.Stat(src); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		mode := os.FileMode(0644)
+		if name == "install.sh" {
+			mode = 0755
+		}
+		if err := stage(src, filepath.Join(installDir, name), mode); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(filepath.Join(extracted, "VERSION"), []byte("v"+strings.TrimPrefix(newVersion, "v")+"\n"), 0644); err != nil {
+		return err
+	}
+	if err := stage(filepath.Join(extracted, "VERSION"), filepath.Join(installDir, "VERSION"), 0644); err != nil {
+		return err
+	}
+	if err := stage(filepath.Join(extracted, "emosup-server"), filepath.Join(installDir, "emosup-server"), 0755); err != nil {
+		return err
+	}
+	for i, f := range files {
+		if err := os.Rename(filepath.Join(f.stage, "new"), f.dst); err != nil {
+			for j := i - 1; j >= 0; j-- {
+				prev := files[j]
+				if prev.hadOld {
+					err = errors.Join(err, os.Rename(filepath.Join(prev.stage, "old"), prev.dst))
+				} else {
+					err = errors.Join(err, os.Remove(prev.dst))
+				}
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 // systemdUnit returns the systemd unit name managing this process (derived
@@ -599,100 +629,6 @@ func parseSystemdUnitFromCgroup(cgroup string) string {
 		}
 	}
 	return ""
-}
-
-// upgradeLogPath is where the restart script writes diagnostics.
-func upgradeLogPath() string {
-	return filepath.Join(os.TempDir(), "emosup-upgrade.log")
-}
-
-// scheduleRestart spawns a detached script that waits for this process to exit
-// and then brings the service back up. Layered strategy:
-//
-//  1. The server itself exits with a non-zero code (ExitCodeRestart), so
-//     systemd units with Restart=on-failure restart automatically — no
-//     systemctl permissions needed.
-//  2. The script, for units without Restart=on-failure: systemctl restart the
-//     real unit (resolved from the cgroup, not a hard-coded name), falling
-//     back to systemctl start, then to a direct re-exec.
-//  3. Every step is appended to /tmp/emosup-upgrade.log for diagnostics.
-func scheduleRestart(installDir string, pid int) error {
-	logPath := upgradeLogPath()
-	unit := systemdUnit()
-	script := buildRestartScript(logPath)
-
-	scriptPath := filepath.Join(os.TempDir(), fmt.Sprintf("emosup-restart-%d.sh", pid))
-	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
-		return err
-	}
-
-	cmd := exec.Command("setsid", "-f", "/bin/sh", scriptPath, strconv.Itoa(pid), installDir, unit)
-	if err := cmd.Start(); err != nil {
-		// setsid may be unavailable; fall back to a detached background process.
-		cmd = exec.Command("/bin/sh", "-c",
-			fmt.Sprintf("nohup /bin/sh %s %d %q %q >/dev/null 2>&1 &", scriptPath, pid, installDir, unit))
-		if err2 := cmd.Start(); err2 != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// buildRestartScript renders the detached restart script. The log path is
-// shell-quoted so paths with spaces survive.
-func buildRestartScript(logPath string) string {
-	quote := func(s string) string { return strings.ReplaceAll(s, "'", `'\''`) }
-	return fmt.Sprintf(`#!/bin/sh
-LOG='%s'
-log() { echo "$(date '+%%F %%T') $*" >> "$LOG"; }
-log "restart script started: pid=$1 dir=$2 unit=$3"
-PID="$1"; DIR="$2"; UNIT="$3"
-i=0
-while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 90 ]; do sleep 1; i=$((i+1)); done
-log "old process exited (waited ${i}s)"
-kill -9 "$PID" 2>/dev/null || true
-restarted=0
-if [ -n "$UNIT" ] && command -v systemctl >/dev/null 2>&1; then
-  if systemctl is-active --quiet "$UNIT" 2>/dev/null; then
-    log "unit $UNIT already active (systemd auto-restart)"
-    restarted=1
-  else
-    systemctl restart "$UNIT" >/dev/null 2>&1
-    j=0
-    while ! systemctl is-active --quiet "$UNIT" 2>/dev/null && [ "$j" -lt 20 ]; do sleep 1; j=$((j+1)); done
-    if systemctl is-active --quiet "$UNIT" 2>/dev/null; then
-      log "unit $UNIT restarted via systemctl"
-      restarted=1
-    else
-      log "systemctl restart failed; trying start"
-      systemctl start "$UNIT" >/dev/null 2>&1
-      sleep 2
-      if systemctl is-active --quiet "$UNIT" 2>/dev/null; then
-        log "unit $UNIT started via systemctl"
-        restarted=1
-      else
-        log "systemctl failed; falling back to direct re-exec"
-      fi
-    fi
-  fi
-else
-  log "no systemd unit detected; using direct re-exec"
-fi
-if [ "$restarted" -eq 0 ]; then
-  if cd "$DIR" 2>/dev/null; then
-    nohup ./emosup-server >/dev/null 2>&1 &
-    log "re-exec started ./emosup-server (pid $!)"
-  else
-    log "re-exec failed: cannot cd $DIR"
-  fi
-fi
-log "restart script finished"
-`, quote(logPath))
-}
-
-func dirExists(path string) bool {
-	info, err := os.Stat(path)
-	return err == nil && info.IsDir()
 }
 
 func fileExists(path string) bool {

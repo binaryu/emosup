@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -31,16 +32,29 @@ func (h *EventsHandler) streamEvents(c *gin.Context) {
 	defer h.eventBus.Unsubscribe(ch)
 
 	ctx := c.Request.Context()
+	if _, err := fmt.Fprint(c.Writer, ": connected\n\n"); err != nil {
+		return
+	}
+	c.Writer.Flush()
+	heartbeat := time.NewTicker(20 * time.Second)
+	defer heartbeat.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-heartbeat.C:
+			if _, err := fmt.Fprint(c.Writer, ": keep-alive\n\n"); err != nil {
+				return
+			}
+			c.Writer.Flush()
 		case event, ok := <-ch:
 			if !ok {
 				return
 			}
 			data, _ := json.Marshal(event)
-			fmt.Fprintf(c.Writer, "data: %s\n\n", data)
+			if _, err := fmt.Fprintf(c.Writer, "data: %s\n\n", data); err != nil {
+				return
+			}
 			c.Writer.Flush()
 		}
 	}

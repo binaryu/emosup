@@ -58,9 +58,11 @@ type QBittorrentConfig struct {
 	BaseURL  string `json:"base_url"`
 	Username string `json:"username"`
 	Password string `json:"password"`
-	// SavePath is where added torrents are downloaded. Must be inside the
-	// local media root so emosup can scan the files. Empty = <local root>/BT.
+	// SavePath belongs to qB, not this process. Empty uses qB's default.
 	SavePath string `json:"save_path"`
+	// Optional paired prefixes for containers/remote qB instances.
+	RemoteRoot string `json:"remote_root"`
+	LocalRoot  string `json:"local_root"`
 }
 
 type WorkerConfig struct {

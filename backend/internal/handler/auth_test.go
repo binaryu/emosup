@@ -84,6 +84,11 @@ func TestAuthLoginAndProtectedRoute(t *testing.T) {
 		t.Fatalf("unexpected login payload: %s", loginRec.Body.String())
 	}
 
+	queryRec := httptest.NewRecorder()
+	router.ServeHTTP(queryRec, httptest.NewRequest(http.MethodGet, "/api/config?token="+loginPayload.Data.Token, nil))
+	if queryRec.Code != http.StatusUnauthorized {
+		t.Fatalf("query credential accepted outside SSE: %d", queryRec.Code)
+	}
 	// Protected route with token.
 	authCfgReq := httptest.NewRequest(http.MethodGet, "/api/config", nil)
 	authCfgReq.Header.Set("Authorization", "Bearer "+loginPayload.Data.Token)

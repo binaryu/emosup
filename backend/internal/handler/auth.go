@@ -36,7 +36,7 @@ func (h *AuthHandler) Middleware() gin.HandlerFunc {
 		}
 
 		token := extractBearerToken(c)
-		if token == "" {
+		if token == "" && c.Request.Method == http.MethodGet && c.FullPath() == "/api/tasks/events" {
 			// EventSource cannot set Authorization headers; allow ?token= for SSE.
 			token = strings.TrimSpace(c.Query("token"))
 		}

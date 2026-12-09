@@ -92,6 +92,8 @@ func (h *TaskHandler) listTasks(c *gin.Context) {
 		Status:   c.Query("status"),
 		Page:     page,
 		PageSize: pageSize,
+		ScanID:   c.Query("scan_id"),
+		IDs:      c.Query("ids"),
 	})
 	if err != nil {
 		respondTaskError(c, err)
@@ -180,8 +182,7 @@ func (h *TaskHandler) deleteTask(c *gin.Context) {
 }
 
 func (h *TaskHandler) listTaskIDs(c *gin.Context) {
-	status := c.Query("status")
-	ids, err := h.service.ListAllTaskIDs(c.Request.Context(), status)
+	ids, err := h.service.ListAllTaskIDs(c.Request.Context(), service.ListTasksRequest{Status: c.Query("status"), ScanID: c.Query("scan_id"), IDs: c.Query("ids")})
 	if err != nil {
 		respondTaskError(c, err)
 		return

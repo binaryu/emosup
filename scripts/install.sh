@@ -13,7 +13,8 @@ VERSION="${EMOSUP_VERSION:-}"
 PORT="${EMOSUP_PORT:-}"
 BUNDLE="${EMOSUP_BUNDLE:-}"
 SERVICE_NAME="emosup"
-KEEP_DATA=0
+KEEP_DATA=1
+NO_SYSTEMD=0
 NONINTERACTIVE="${EMOSUP_NONINTERACTIVE:-0}"
 EMOSUP_PROXY="${EMOSUP_PROXY:-}"
 
@@ -99,16 +100,18 @@ resolve_version() {
   echo "$tag"
 }
 
-download_and_extract() {
+download_and_extract() (
   local version="$1" arch="$2" dest="$3"
   local asset="emosup-linux-${arch}.tar.gz"
-  local tmp
+  local tmp stage=""
   tmp="$(mktemp -d)"
+  trap 'rm -rf -- "$tmp"; if [[ -n "$stage" ]]; then rm -rf -- "$stage"; fi' EXIT
 
   if [[ -n "$BUNDLE" ]]; then
     [[ -f "$BUNDLE" ]] || { rm -rf "$tmp"; die "找不到 bundle: ${BUNDLE}"; }
     log "使用本地 bundle ${BUNDLE}"
-    cp -a "$BUNDLE" "${tmp}/${asset}"
+    cp -- "$BUNDLE" "${tmp}/${asset}"
+    if [[ -f "${BUNDLE}.sha256" ]]; then cp -- "${BUNDLE}.sha256" "${tmp}/${asset}.sha256"; fi
   else
     local url="${GITHUB_RELEASES}/download/${version}/${asset}"
     local proxy_url
@@ -119,54 +122,45 @@ download_and_extract() {
       die "下载失败。请确认 Release ${version} 已发布且包含 ${asset}"
     fi
 
-    if http_get "$(proxy_github_url "${url}.sha256")" "${tmp}/${asset}.sha256" 2>/dev/null; then
-      log "校验 SHA256"
-      (cd "$tmp" && sha256sum -c "${asset}.sha256") || { rm -rf "$tmp"; die "校验和失败"; }
-    else
-      warn "未找到 .sha256，跳过校验"
-    fi
+    http_get "$(proxy_github_url "${url}.sha256")" "${tmp}/${asset}.sha256" || die "缺少 SHA256 校验文件，未更改安装"
   fi
-
-  tar -xzf "${tmp}/${asset}" -C "$tmp"
-  local extracted
-  extracted="$(find "$tmp" -maxdepth 1 -type d \( -name 'emosup-linux-*' -o -name 'emosup' \) | head -1)"
-  [[ -n "$extracted" && -x "${extracted}/emosup-server" ]] || {
-    rm -rf "$tmp"
-    die "解压后未找到 emosup-server"
-  }
-
-  mkdir -p "$dest"
-  # Rename data/ aside (same filesystem → instant) instead of copying it to
-  # /tmp: the download cache can be tens of GB and /tmp may be a small tmpfs.
-  local keep_data=""
-  if [[ -d "${dest}/data" ]]; then
-    keep_data="${dest}/.upgrade-data-bak"
-    rm -rf "$keep_data"
-    mv "${dest}/data" "$keep_data"
+  if [[ -f "${tmp}/${asset}.sha256" ]]; then
+    local sum
+    read -r sum _ < "${tmp}/${asset}.sha256" || [[ -n "$sum" ]]
+    [[ "$sum" =~ ^[[:xdigit:]]{64}$ ]] || die "无效的 SHA256"
+    (cd "$tmp" && printf '%s  %s\n' "$sum" "$asset" | sha256sum -c -) || die "校验和失败，未更改安装"
   fi
-  if [[ -f "${dest}/emosup.env" ]]; then
-    cp -a "${dest}/emosup.env" "${tmp}/_keep_env"
-  fi
+  tar --no-same-owner --no-same-permissions -xzf "${tmp}/${asset}" -C "$tmp"
+  local extracted="${tmp}/emosup-linux-${arch}" file rel
+  [[ -d "$extracted" ]] || extracted="${tmp}/emosup"
+  [[ -s "$extracted/emosup-server" && -x "$extracted/emosup-server" && -s "$extracted/frontend/index.html" && -d "$extracted/frontend/assets" ]] || die "升级包缺少程序或前端"
+  [[ -z "$(find "$extracted" ! -type d ! -type f -print -quit)" ]] || die "升级包包含非常规文件"
+  local -a assets=("$extracted"/frontend/assets/*) files=()
+  [[ -f "${assets[0]}" ]] || die "升级包无前端资源"
+  for file in "${assets[@]}"; do files+=("${file#"$extracted"/}"); done
+  for rel in config.example.json emosup.service install.sh README.txt; do
+    if [[ -f "$extracted/$rel" ]]; then files+=("$rel"); fi
+  done
+  printf '%s\n' "$version" > "$extracted/VERSION"
+  files+=(frontend/index.html VERSION emosup-server)
 
-  # Replace program files, preserve data/env
-  find "$dest" -mindepth 1 -maxdepth 1 ! -name .upgrade-data-bak ! -name emosup.env -exec rm -rf {} +
-  cp -a "${extracted}/." "$dest/"
-  chmod +x "${dest}/emosup-server"
-
-  if [[ -n "$keep_data" && -d "$keep_data" ]]; then
-    rm -rf "${dest}/data"
-    mv "$keep_data" "${dest}/data"
-  else
-    mkdir -p "${dest}/data/downloads"
-  fi
-  if [[ -f "${tmp}/_keep_env" ]]; then
-    mv "${tmp}/_keep_env" "${dest}/emosup.env"
-  fi
-
-  echo "$version" > "${dest}/VERSION"
-  rm -rf "$tmp"
+  mkdir -p -- "$dest"
+  for rel in frontend frontend/assets; do
+    [[ ! -L "$dest/$rel" ]] || die "安装目标不能是符号链接: $rel"
+    mkdir -p -- "$dest/$rel"
+  done
+  stage="$(mktemp -d -- "$dest/.emosup-update-XXXXXXXX")"
+  for rel in "${files[@]}"; do
+    [[ -f "$extracted/$rel" && ! -L "$dest/$rel" && ( ! -e "$dest/$rel" || -f "$dest/$rel" ) ]] || die "安装目标无效: $rel"
+    install -Dm644 -- "$extracted/$rel" "$stage/$rel"
+    if [[ "$rel" == emosup-server || "$rel" == install.sh ]]; then chmod 755 "$stage/$rel"; fi
+  done
+  # Only release-owned files, atomically replaced on the target filesystem.
+  # data, env and unrelated files never move (including a live SQLite WAL).
+  for rel in "${files[@]}"; do mv -fT -- "$stage/$rel" "$dest/$rel"; done
+  mkdir -p -- "$dest/data/downloads"
   log "已安装到 ${dest}（版本 ${version}）"
-}
+)
 
 write_env_file() {
   local dest="$1"
@@ -191,6 +185,7 @@ EOF
 
 install_systemd() {
   local dest="$1"
+  if (( NO_SYSTEMD )); then return 1; fi
   if ! command -v systemctl >/dev/null 2>&1; then
     warn "无 systemd，跳过服务注册。手动: cd ${dest} && ./emosup-server"
     return 1
@@ -230,23 +225,22 @@ EOF
   return 0
 }
 
+owns_unit() {
+  (( ! NO_SYSTEMD )) && is_root && [[ -f "/etc/systemd/system/${SERVICE_NAME}.service" ]] &&
+    grep -Fxq "WorkingDirectory=${INSTALL_DIR}" "/etc/systemd/system/${SERVICE_NAME}.service"
+}
+
 stop_service() {
-  if command -v systemctl >/dev/null 2>&1 && is_root; then
-    systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
-  fi
-  pkill -f "${INSTALL_DIR}/emosup-server" 2>/dev/null || true
-  # Wait for the process to actually exit before releasing the port.
-  local waited=0
-  while (( waited < 5 )); do
-    if ! pgrep -f "${INSTALL_DIR}/emosup-server" >/dev/null 2>&1; then
-      return 0
+  if owns_unit; then systemctl stop "$SERVICE_NAME"; fi
+  # Never match an arbitrary command line or kill a process from another install.
+  local pid exe
+  while read -r pid; do
+    [[ -n "$pid" ]] || continue
+    exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+    if [[ "${exe% (deleted)}" == "$INSTALL_DIR/emosup-server" ]]; then
+      die "请先停止手动启动的服务 (PID $pid)，再卸载"
     fi
-    sleep 0.5
-    (( waited++ ))
-  done
-  # Force kill if still alive after 2.5s.
-  pkill -9 -f "${INSTALL_DIR}/emosup-server" 2>/dev/null || true
-  sleep 0.5
+  done < <(pgrep -x emosup-server || true)
 }
 
 # Ask for listen port when interactive and not already set via --port / EMOSUP_PORT.
@@ -266,7 +260,8 @@ prompt_port() {
   fi
 
   local default_port=8080
-  if [[ "$NONINTERACTIVE" == "1" ]] || [[ ! -t 0 ]]; then
+  if [[ "$NONINTERACTIVE" == "1" ]]; then PORT="$default_port"; return; fi
+  if [[ ! -t 0 ]]; then
     # Piped install (curl | bash): stdin is the script, not a TTY.
     # Try to read from /dev/tty so the user can still answer.
     if [[ -r /dev/tty ]] && [[ -w /dev/tty ]]; then
@@ -306,7 +301,8 @@ prompt_proxy() {
   if [[ -n "$EMOSUP_PROXY" ]]; then
     return
   fi
-  if [[ "$NONINTERACTIVE" == "1" ]] || [[ ! -t 0 ]]; then
+  if [[ "$NONINTERACTIVE" == "1" ]]; then EMOSUP_PROXY=0; return; fi
+  if [[ ! -t 0 ]]; then
     if [[ -r /dev/tty ]] && [[ -w /dev/tty ]]; then
       local answer=""
       echo -en "${GREEN}[emosup]${NC} 是否使用国内代理加速 GitHub 下载？[y/N]: " > /dev/tty || true
@@ -352,8 +348,7 @@ cmd_install() {
   log "架构=${arch} 版本=${version} 目录=${INSTALL_DIR} 端口=${PORT}${EMOSUP_PROXY:+ 代理=${EMOSUP_PROXY}}"
 
   if [[ -x "${INSTALL_DIR}/emosup-server" ]]; then
-    warn "检测到已有安装，将覆盖程序文件并保留 data/"
-    stop_service
+    warn "检测到已有安装，仅更新程序文件；保留 data/、环境文件及自建文件"
   fi
 
   download_and_extract "$version" "$arch" "$INSTALL_DIR"
@@ -379,34 +374,24 @@ cmd_update() {
   [[ -d "$INSTALL_DIR" && -x "${INSTALL_DIR}/emosup-server" ]] \
     || die "未找到安装: ${INSTALL_DIR}，请先 install"
   log "更新 emosup …"
-  stop_service
   cmd_install
 }
 
 cmd_uninstall() {
   log "卸载 emosup → ${INSTALL_DIR}"
+  [[ -f "$INSTALL_DIR/VERSION" && -x "$INSTALL_DIR/emosup-server" ]] || die "不是已知的安装目录"
   stop_service
-  if is_root && [[ -f "/etc/systemd/system/${SERVICE_NAME}.service" ]]; then
+  if owns_unit; then
     systemctl disable "${SERVICE_NAME}" 2>/dev/null || true
     rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
     systemctl daemon-reload 2>/dev/null || true
     log "已移除 systemd unit"
   fi
 
-  if [[ ! -d "$INSTALL_DIR" ]]; then
-    warn "安装目录不存在"
-    return 0
-  fi
-
-  if [[ "$KEEP_DATA" -eq 1 && -d "${INSTALL_DIR}/data" ]]; then
-    local bak
-    bak="${INSTALL_DIR%/}.data.bak.$(date +%Y%m%d%H%M%S)"
-    mv "${INSTALL_DIR}/data" "$bak"
-    log "数据已保留: ${bak}"
-  fi
-  rm -rf "$INSTALL_DIR"
-  log "卸载完成"
-  [[ "$KEEP_DATA" -eq 0 ]] && warn "数据已删除；若要保留: uninstall --keep-data"
+  rm -f -- "$INSTALL_DIR/emosup-server" "$INSTALL_DIR/VERSION" "$INSTALL_DIR/install.sh" "$INSTALL_DIR/config.example.json" "$INSTALL_DIR/emosup.service" "$INSTALL_DIR/README.txt"
+  if [[ ! -L "$INSTALL_DIR/frontend" ]]; then rm -f -- "$INSTALL_DIR/frontend/index.html"; fi
+  if [[ "$KEEP_DATA" -eq 0 ]]; then rm -rf -- "$INSTALL_DIR/data"; fi
+  log "已移除程序。环境文件、自建文件和静态资源保留在 $INSTALL_DIR；--purge-data 才会删除 data/"
 }
 
 cmd_status() {
@@ -439,10 +424,10 @@ usage() {
 emosup 安装脚本
 
 用法:
-  $0 install   [--dir DIR] [--version TAG] [--port PORT] [--proxy URL|1]
+  $0 install   [--no-systemd] [--dir DIR] [--version TAG] [--port PORT] [--proxy URL|1]
   $0 install   [--bundle /path/to/emosup-linux-amd64.tar.gz] [--dir DIR] [--port PORT]
   $0 update    [--dir DIR] [--version TAG] [--port PORT] [--bundle FILE] [--proxy URL|1]
-  $0 uninstall [--dir DIR] [--keep-data]
+  $0 uninstall [--dir DIR] [--keep-data|--purge-data]
   $0 status    [--dir DIR]
   $0 restart
 
@@ -478,12 +463,16 @@ main() {
       --bundle)   BUNDLE="$2"; shift 2 ;;
       --proxy)    EMOSUP_PROXY="$2"; shift 2 ;;
       --keep-data) KEEP_DATA=1; shift ;;
+      --no-systemd) NO_SYSTEMD=1; shift ;;
+      --purge-data) KEEP_DATA=0; shift ;;
       -y|--yes)   NONINTERACTIVE=1; shift ;;
       -h|--help)  usage; exit 0 ;;
-      *)          shift ;;
+      *)          die "未知选项: $1" ;;
     esac
   done
-  # PORT already set from EMOSUP_PORT at startup, or from --port above.
+  INSTALL_DIR="$(realpath -m -- "$INSTALL_DIR")"
+  [[ "$INSTALL_DIR" != / ]] || die "不能使用根目录安装"
+  if [[ -n "$PORT" ]]; then [[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) || die "无效端口"; fi
 
   case "$action" in
     install|"")   cmd_install ;;

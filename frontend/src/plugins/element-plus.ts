@@ -1,5 +1,12 @@
 import type { App, Component } from 'vue'
 import {
+  ElLoading,
+  ElDialog,
+  ElDivider,
+  ElIcon,
+  ElPopover,
+  ElRadioButton,
+  ElRadioGroup,
   ElAlert,
   ElButton,
   ElCard,
@@ -26,6 +33,13 @@ import {
   ElTimelineItem,
 } from 'element-plus'
 
+import 'element-plus/es/components/loading/style/css'
+import 'element-plus/es/components/dialog/style/css'
+import 'element-plus/es/components/divider/style/css'
+import 'element-plus/es/components/icon/style/css'
+import 'element-plus/es/components/popover/style/css'
+import 'element-plus/es/components/radio-button/style/css'
+import 'element-plus/es/components/radio-group/style/css'
 import 'element-plus/es/components/alert/style/css'
 import 'element-plus/es/components/button/style/css'
 import 'element-plus/es/components/card/style/css'
@@ -54,6 +68,12 @@ import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/message-box/style/css'
 
 const components: Component[] = [
+  ElDialog,
+  ElDivider,
+  ElIcon,
+  ElPopover,
+  ElRadioButton,
+  ElRadioGroup,
   ElAlert,
   ElButton,
   ElCard,
@@ -81,6 +101,7 @@ const components: Component[] = [
 ]
 
 export function registerElementPlus(app: App) {
+  app.use(ElLoading)
   for (const component of components) {
     app.component((component as { name: string }).name, component)
   }

@@ -1,4 +1,4 @@
-FROM node:20-alpine AS frontend-build
+FROM node:24-alpine AS frontend-build
 WORKDIR /src/frontend
 
 COPY frontend/package.json frontend/package-lock.json ./
@@ -7,7 +7,7 @@ RUN npm config set registry https://registry.npmjs.org/ && npm ci
 COPY frontend/ ./
 RUN npm run build
 
-FROM golang:1.25-alpine AS backend-build
+FROM golang:1.27-alpine AS backend-build
 WORKDIR /src/backend
 
 ARG EMOSUP_VERSION=dev
@@ -15,9 +15,9 @@ COPY backend/go.mod backend/go.sum ./
 RUN go mod download
 
 COPY backend/ ./
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w -X emosup/backend/internal/version.Version=${EMOSUP_VERSION}" -o /out/emosup-server ./cmd/server
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X emosup/backend/internal/version.Version=${EMOSUP_VERSION}" -o /out/emosup-server ./cmd/server
 
-FROM alpine:3.21
+FROM alpine:3.23
 WORKDIR /app
 
 RUN apk add --no-cache ca-certificates tzdata \

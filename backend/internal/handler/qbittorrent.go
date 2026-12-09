@@ -22,6 +22,7 @@ func (h *QBittorrentHandler) RegisterRoutes(router *gin.RouterGroup) {
 	router.GET("/qbittorrent/torrents", h.listTorrents)
 	router.POST("/qbittorrent/torrents", h.addTorrents)
 	router.GET("/qbittorrent/torrents/:hash/files", h.listTorrentFiles)
+	router.GET("/qbittorrent/torrents/:hash/path", h.checkPath)
 	router.POST("/qbittorrent/torrents/pause", h.pauseTorrents)
 	router.POST("/qbittorrent/torrents/resume", h.resumeTorrents)
 	router.DELETE("/qbittorrent/torrents", h.deleteTorrents)
@@ -64,12 +65,23 @@ func (h *QBittorrentHandler) addTorrents(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Minute)
 	defer cancel()
 
-	torrents, err := h.service.AddTorrents(ctx, req.URLs)
+	submitted, err := h.service.AddTorrents(ctx, req.URLs)
 	if err != nil {
 		respondError(c, http.StatusBadGateway, err.Error())
 		return
 	}
-	respondOK(c, torrents)
+	respondOK(c, gin.H{"submitted": submitted})
+}
+
+func (h *QBittorrentHandler) checkPath(c *gin.Context) {
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	defer cancel()
+	result, err := h.service.CheckPath(ctx, c.Param("hash"))
+	if err != nil {
+		respondError(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	respondOK(c, result)
 }
 
 func (h *QBittorrentHandler) listTorrentFiles(c *gin.Context) {
@@ -131,7 +143,11 @@ func (h *QBittorrentHandler) deleteTorrents(c *gin.Context) {
 	defer cancel()
 
 	if err := h.service.Delete(ctx, req.Hashes, req.DeleteFiles); err != nil {
-		respondError(c, http.StatusBadGateway, err.Error())
+		status := http.StatusBadGateway
+		if req.DeleteFiles {
+			status = http.StatusForbidden
+		}
+		respondError(c, status, err.Error())
 		return
 	}
 	respondOK(c, gin.H{"deleted": true})
@@ -139,8 +155,9 @@ func (h *QBittorrentHandler) deleteTorrents(c *gin.Context) {
 
 func (h *QBittorrentHandler) scanTorrent(c *gin.Context) {
 	var req struct {
-		TMDBID    int64  `json:"tmdb_id"`
-		VideoType string `json:"video_type"`
+		TMDBID      int64  `json:"tmdb_id"`
+		VideoType   string `json:"video_type"`
+		FileIndices []int  `json:"file_indices"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		respondError(c, http.StatusBadRequest, err.Error())
@@ -150,7 +167,7 @@ func (h *QBittorrentHandler) scanTorrent(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Minute)
 	defer cancel()
 
-	scan, err := h.service.ScanTorrent(ctx, c.Param("hash"), req.TMDBID, req.VideoType)
+	scan, err := h.service.ScanTorrent(ctx, c.Param("hash"), req.TMDBID, req.VideoType, req.FileIndices...)
 	if err != nil {
 		respondError(c, http.StatusBadRequest, err.Error())
 		return

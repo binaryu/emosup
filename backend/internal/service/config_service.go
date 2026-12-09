@@ -34,6 +34,9 @@ func (s *ConfigService) SaveConfig(_ context.Context, cfg model.AppConfig) (mode
 		return model.AppConfig{}, err
 	}
 
+	if err := validateBTMapping(merged.QBittorrent); err != nil {
+		return model.AppConfig{}, err
+	}
 	if err := s.store.SaveConfig(merged); err != nil {
 		return model.AppConfig{}, err
 	}

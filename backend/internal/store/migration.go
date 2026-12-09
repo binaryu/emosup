@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS config (
 
 CREATE TABLE IF NOT EXISTS scans (
   id TEXT PRIMARY KEY,
+  bt_hash TEXT DEFAULT '',
   source TEXT NOT NULL DEFAULT '',
   path TEXT NOT NULL DEFAULT '',
   tmdb_id INTEGER NOT NULL DEFAULT 0,
@@ -24,6 +25,7 @@ CREATE TABLE IF NOT EXISTS scans (
 
 CREATE TABLE IF NOT EXISTS scan_items (
   id TEXT PRIMARY KEY,
+  bt_file_index INTEGER,
   scan_session_id TEXT NOT NULL,
   openlist_path TEXT NOT NULL DEFAULT '',
   file_name TEXT NOT NULL DEFAULT '',
@@ -47,6 +49,8 @@ CREATE INDEX IF NOT EXISTS idx_scan_items_scan ON scan_items(scan_session_id);
 
 CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY,
+  source_bt_hash TEXT DEFAULT '',
+  source_bt_file_index INTEGER,
   scan_session_id TEXT NOT NULL DEFAULT '',
   scan_item_id TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT '',
@@ -65,6 +69,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   target_item_type TEXT NOT NULL DEFAULT '',
   target_item_id INTEGER NOT NULL DEFAULT 0,
   target_title TEXT NOT NULL DEFAULT '',
+  dl_etag TEXT NOT NULL DEFAULT '',
   dl_save_dir TEXT NOT NULL DEFAULT '',
   dl_local_path TEXT NOT NULL DEFAULT '',
   dl_status TEXT NOT NULL DEFAULT '',
@@ -120,12 +125,17 @@ func migrate(db *sql.DB) error {
 		return err
 	}
 	for _, c := range []struct{ table, name, definition string }{
+		{"tasks", "dl_etag", "TEXT NOT NULL DEFAULT ''"},
 		{"tasks", "ul_upload_type", "TEXT NOT NULL DEFAULT ''"},
 		{"tasks", "ul_multipart_size_min", "INTEGER NOT NULL DEFAULT 0"},
 		{"tasks", "ul_multipart_size_max", "INTEGER NOT NULL DEFAULT 0"},
 		{"tasks", "ul_multipart_presigns", "TEXT NOT NULL DEFAULT '[]'"},
 		{"tasks", "ul_multipart_parts", "TEXT NOT NULL DEFAULT '[]'"},
 		{"tasks", "keep_local_file", "INTEGER NOT NULL DEFAULT 0"},
+		{"scans", "bt_hash", "TEXT DEFAULT ''"},
+		{"scan_items", "bt_file_index", "INTEGER"},
+		{"tasks", "source_bt_hash", "TEXT DEFAULT ''"},
+		{"tasks", "source_bt_file_index", "INTEGER"},
 	} {
 		var exists bool
 		if err := tx.QueryRow(columnExistsSQL, c.table, c.name).Scan(&exists); err != nil {
@@ -136,6 +146,10 @@ func migrate(db *sql.DB) error {
 				return err
 			}
 		}
+	}
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_bt_source_target
+ON tasks(source_bt_hash COLLATE NOCASE, source_bt_file_index, target_item_type, target_item_id)`); err != nil {
+		return err
 	}
 	var legacy bool
 	if err := tx.QueryRow(columnExistsSQL, "tasks", "dl_aria2_gid").Scan(&legacy); err != nil {

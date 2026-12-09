@@ -877,7 +877,7 @@ func (c *stubEmosUploadClient) GetUploadToken(_ context.Context, _ client.EmosAc
 	return c.tokenResult, c.tokenErr
 }
 
-func (c *stubEmosUploadClient) UploadFile(_ context.Context, uploadType string, _ string, _ string, _ int64, _ int64, onProgress func(client.EmosUploadProgress) error) error {
+func (c *stubEmosUploadClient) UploadFile(_ context.Context, uploadType string, _ string, _ string, _ int64, _ int64, onProgress func(client.EmosUploadProgress) error, _ ...func(int64)) error {
 	c.uploadFileCalls = append(c.uploadFileCalls, uploadType)
 	for _, progress := range c.uploadProgress {
 		if onProgress != nil {
@@ -1233,6 +1233,9 @@ func TestMultipartSpeedMatchesThrottledUpstream(t *testing.T) {
 done:
 	t.Logf("speeds: %v", allSpeeds)
 	t.Logf("max reported speed: %.1f MB/s (%d samples)", float64(maxSpeed)/(1024*1024), sampleCount)
+	if sampleCount == 0 || maxSpeed < 1024*1024 {
+		t.Fatalf("throttled upload never produced a useful speed: max=%d samples=%d", maxSpeed, sampleCount)
+	}
 	// 10MB/s upstream: allow 2.5x for EMA warmup/bursts, but 400MB/s must fail.
 	if maxSpeed > 25*1024*1024 {
 		t.Fatalf("reported speed %.1f MB/s is far above the 10MB/s throttle", float64(maxSpeed)/(1024*1024))

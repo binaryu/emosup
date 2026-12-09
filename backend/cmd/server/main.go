@@ -28,7 +28,14 @@ func main() {
 	log.Printf("emosup %s starting", version.Version)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := application.Run(ctx); err != nil {
+	next, err := application.Run(ctx)
+	if err != nil {
 		log.Fatalf("run server failed: %v", err)
+	}
+	if next != "" && ctx.Err() == nil {
+		stop()
+		if err := syscall.Exec(next, os.Args, os.Environ()); err != nil {
+			log.Fatalf("upgrade: start installed server: %v", err)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package scheduler
 import (
 	"context"
 	"log"
+	"math"
 	"sync"
 	"syscall"
 	"time"
@@ -13,10 +14,10 @@ import (
 )
 
 type RuntimeStatus struct {
-	SchedulerRunning bool     `json:"scheduler_running"`
-	CurrentTaskIDs   []string `json:"current_task_ids"`
-	CurrentStage     string   `json:"current_stage"`
-	MaxConcurrency   int      `json:"max_concurrency"`
+	SchedulerRunning bool       `json:"scheduler_running"`
+	CurrentTaskIDs   []string   `json:"current_task_ids"`
+	CurrentStage     string     `json:"current_stage"`
+	MaxConcurrency   int        `json:"max_concurrency"`
 	StartedAt        *time.Time `json:"started_at,omitempty"`
 }
 
@@ -131,7 +132,7 @@ func taskRemainingBytes(task model.Task) int64 {
 // downloadDiskHeadroom free. Bytes already on disk are excluded from
 // committed because statfs free already accounts for them.
 func diskAllowsDownload(free, committed, next int64) bool {
-	return free >= committed+next+downloadDiskHeadroom
+	return committed >= 0 && next >= 0 && free >= downloadDiskHeadroom && committed <= free-downloadDiskHeadroom && next <= free-downloadDiskHeadroom-committed
 }
 
 func max(a, b int) int {
@@ -221,82 +222,47 @@ func (m *Manager) tick(ctx context.Context) error {
 	}
 	m.mu.Unlock()
 
-	// 1) Uploads first, from their own pool (bandwidth-bound, no disk risk):
-	// completed downloads are uploaded promptly instead of piling up on disk.
-	ulCeiling := m.uploadCeiling()
-	for ulActive < ulCeiling {
-		task, found, err := m.taskService.GetNextUploadTask(ctx, activeIDs)
-		if err != nil {
-			return err
-		}
-		if !found {
-			break
-		}
-		log.Printf("scheduler picked upload task: %s status=%s", task.ID, task.Status)
-		m.startTask(ctx, task)
-		activeIDs[task.ID] = struct{}{}
-		ulActive++
-	}
-
-	// 2) Downloads: capped at the user max raised by the auto-tuner, AND
-	// gated by free disk space using real task sizes, so concurrent downloads
-	// can never fill the disk.
-	dlCeiling := m.downloadCeiling()
-	if dlActive >= dlCeiling {
-		return nil
-	}
-	committed, err := m.diskCommittedBytes(ctx, activeIDs)
+	// Use one lightweight ordered snapshot for both pools and disk admission.
+	tasks, err := m.taskService.SchedulingTasks(ctx)
 	if err != nil {
 		return err
 	}
-	free := m.freeDiskBytes(cfg.Download.Dir)
-	diskKnown := free >= 0
-	for dlActive < dlCeiling {
-		task, found, err := m.taskService.GetNextDownloadTask(ctx, activeIDs)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return nil
-		}
-		next := taskDiskBytes(task)
-		if diskKnown && !diskAllowsDownload(free, committed, next) {
-			// Disk cannot hold the next file — stop admitting downloads this
-			// tick; uploads (step 1) keep draining parked files.
-			return nil
-		}
-		log.Printf("scheduler picked download task: %s status=%s", task.ID, task.Status)
-		m.startTask(ctx, task)
-		activeIDs[task.ID] = struct{}{}
-		committed += next
-		dlActive++
-	}
-
-	return nil
-}
-
-// diskCommittedBytes sums the bytes still to be written by in-flight
-// downloads (queued-but-started and downloading). Fully written files —
-// parked, uploading, saving or kept — are NOT counted: statfs free space
-// already reflects them, so counting them again would double-count and stall
-// new downloads. Queued-but-not-started tasks are not counted either; the
-// tick adds their size as it admits them.
-func (m *Manager) diskCommittedBytes(ctx context.Context, activeIDs map[string]struct{}) (int64, error) {
-	tasks, err := m.taskService.ListAllTasks(ctx)
-	if err != nil {
-		return 0, err
-	}
+	ulCeiling, dlCeiling := m.uploadCeiling(), m.downloadCeiling()
 	var committed int64
-	for _, task := range tasks {
-		if _, active := activeIDs[task.ID]; !active {
+	for _, t := range tasks {
+		if _, ok := activeIDs[t.ID]; ok && (t.Status == model.TaskStatusDownloading || t.Status == model.TaskStatusQueued) {
+			committed += min(taskRemainingBytes(t), math.MaxInt64-committed)
+		}
+	}
+	var free int64 = -1
+	if dlActive < dlCeiling {
+		free = m.freeDiskBytes(cfg.Download.Dir)
+	}
+	for _, t := range tasks {
+		if t.Paused {
 			continue
 		}
-		switch task.Status {
-		case model.TaskStatusQueued, model.TaskStatusDownloading:
-			committed += taskRemainingBytes(task)
+		if _, active := activeIDs[t.ID]; active {
+			continue
+		}
+		switch t.Status {
+		case model.TaskStatusSaving, model.TaskStatusUploadPending:
+			if ulActive >= ulCeiling {
+				continue
+			}
+			m.startTask(ctx, t)
+			ulActive++
+		case model.TaskStatusQueued:
+			next := taskDiskBytes(t)
+			if dlActive >= dlCeiling || (free >= 0 && !diskAllowsDownload(free, committed, next)) {
+				continue
+			}
+			m.startTask(ctx, t)
+			committed += min(next, math.MaxInt64-committed)
+			dlActive++
 		}
 	}
-	return committed, nil
+	return nil
 }
 
 // freeDiskBytes returns free bytes in dir; -1 when it cannot be measured
@@ -323,7 +289,6 @@ func (m *Manager) recover(ctx context.Context) (RecoverySummary, error) {
 	}
 
 	summary := RecoverySummary{Total: len(tasks)}
-	var resumeTask *model.Task
 
 	for _, task := range tasks {
 		log.Printf("task recovery begin: task=%s status=%s", task.ID, task.Status)
@@ -338,15 +303,6 @@ func (m *Manager) recover(ctx context.Context) (RecoverySummary, error) {
 			}
 			if shouldResume {
 				summary.DownloadingRecovered++
-				if resumeTask == nil {
-					taskCopy := task
-					resumeTask = &taskCopy
-				} else {
-					if _, err := m.taskService.MarkDownloadFailedWithDetails(ctx, task.ID, "recovery", "download_failed", "multiple downloading tasks detected during recovery"); err != nil {
-						return summary, err
-					}
-					summary.DownloadingFailed++
-				}
 			}
 		case model.TaskStatusDownloadCompleted:
 			if _, err := m.downloadExecutor.RecoverTask(ctx, task); err != nil {
@@ -359,30 +315,19 @@ func (m *Manager) recover(ctx context.Context) (RecoverySummary, error) {
 			}
 			summary.UploadingFailed++
 		case model.TaskStatusSaving:
-			recoveredTask, err := m.taskService.RecoverSavingTask(ctx, task.ID)
-			if err != nil {
+			if _, err := m.taskService.RecoverSavingTask(ctx, task.ID); err != nil {
 				summary.SavingFailed++
 				return summary, err
 			}
 			summary.SavingResumed++
-			if resumeTask == nil {
-				taskCopy := recoveredTask
-				resumeTask = &taskCopy
-			}
 		case model.TaskStatusUploadPending:
 			summary.UploadPending++
-			if resumeTask == nil {
-				taskCopy := task
-				resumeTask = &taskCopy
-			}
 		}
 		log.Printf("task recovery result: task=%s status=%s", task.ID, task.Status)
 	}
 
-	if resumeTask != nil {
-		log.Printf("scheduler resumed task: %s status=%s", resumeTask.ID, resumeTask.Status)
-		m.startTask(ctx, *resumeTask)
-	}
+	// Recovery only normalizes persisted state. The regular tick admits all
+	// recovered tasks using the same pause, concurrency and disk guards.
 	return summary, nil
 }
 

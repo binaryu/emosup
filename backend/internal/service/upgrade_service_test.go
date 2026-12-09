@@ -153,7 +153,14 @@ func TestSwapInstallPreservesDataAndEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := swapInstall(installDir, extracted, "1.2.1", filepath.Join(installDir, "frontend")); err != nil {
+	custom := t.TempDir()
+	if err := os.WriteFile(filepath.Join(custom, "keep.txt"), []byte("mine"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extracted, "frontend", "assets", "app.js"), []byte("js"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := swapInstall(installDir, extracted, "1.2.1", custom); err != nil {
 		t.Fatalf("swapInstall: %v", err)
 	}
 
@@ -168,8 +175,23 @@ func TestSwapInstallPreservesDataAndEnv(t *testing.T) {
 	if err != nil || string(env) != "EMOSUP_PORT=8080\n" {
 		t.Fatalf("emosup.env lost: %q err=%v", env, err)
 	}
-	if _, err := os.Stat(filepath.Join(installDir, "stale.txt")); !os.IsNotExist(err) {
-		t.Fatal("stale file should have been removed")
+	for _, p := range []string{filepath.Join(installDir, "stale.txt"), filepath.Join(custom, "keep.txt"), filepath.Join(custom, "assets", "app.js")} {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A broken binary is discovered during staging, before replacing live files.
+	if err := os.Remove(filepath.Join(extracted, "emosup-server")); err != nil {
+		t.Fatal(err)
+	}
+	if err := swapInstall(installDir, extracted, "2.0.0", custom); err == nil {
+		t.Fatal("invalid release accepted")
+	}
+	for p, want := range map[string]string{"emosup-server": "new", "data/emosup.db": "db", "VERSION": "v1.2.1\n"} {
+		got, err := os.ReadFile(filepath.Join(installDir, p))
+		if err != nil || string(got) != want {
+			t.Fatalf("%s after failed upgrade = %q: %v", p, got, err)
+		}
 	}
 	if _, err := os.Stat(filepath.Join(installDir, "frontend", "index.html")); err != nil {
 		t.Fatalf("frontend not copied: %v", err)
@@ -199,18 +221,16 @@ func TestParseSystemdUnitFromCgroup(t *testing.T) {
 	}
 }
 
-func TestBuildRestartScript(t *testing.T) {
-	script := buildRestartScript("/tmp/emosup-upgrade.log")
-	for _, want := range []string{
-		"LOG='/tmp/emosup-upgrade.log'",
-		"systemctl restart \"$UNIT\"",
-		"systemctl start \"$UNIT\"",
-		"nohup ./emosup-server",
-		"restart script finished",
-	} {
-		if !strings.Contains(script, want) {
-			t.Errorf("restart script missing %q", want)
-		}
+func TestUpgradeStartRejectsBusyAndStoppedService(t *testing.T) {
+	svc := NewUpgradeService(make(chan string, 1))
+	svc.lastStatus.Running = true
+	if err := svc.Start(); err == nil {
+		t.Fatal("second concurrent start must fail")
+	}
+	svc.lastStatus.Running = false
+	svc.Stop()
+	if err := svc.Start(); err == nil {
+		t.Fatal("start after shutdown must fail")
 	}
 }
 
@@ -218,15 +238,13 @@ func TestBuildRestartScript(t *testing.T) {
 // its state: running while in flight, and the error text once it fails — the
 // exact information that was previously swallowed by the frontend.
 func TestUpgradeStartStatusErrorSurface(t *testing.T) {
-	svc := NewUpgradeService(nil)
+	svc := NewUpgradeService(make(chan string, 1))
+	t.Cleanup(svc.Stop)
 
 	if err := svc.Start(); err != nil {
 		t.Fatalf("start upgrade: %v", err)
 	}
-	if err := svc.Start(); err == nil {
-		t.Fatal("second concurrent start must fail")
-	}
-	if st := svc.Status(); !st.Running || st.Stage == "" {
+	if st := svc.Status(); st.Stage == "" || (!st.Running && st.Error == "") {
 		t.Fatalf("expected running state, got %+v", st)
 	}
 

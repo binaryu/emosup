@@ -1,592 +1,195 @@
 <template>
-  <div class="task-detail-view">
-    <!-- Top Header -->
-    <PageHeaderCard title="任务详情" subtitle="查看任务的完整执行上下文、来源快照与实时流转日志。">
-      <div class="header-actions">
-        <el-button :loading="taskStore.loading" @click="loadDetail" round>
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
-          <span class="btn-label">刷新数据</span>
-        </el-button>
-      </div>
+  <div class="task-detail-view page-stack">
+    <PageHeaderCard eyebrow="03 · 任务详情" :title="task?.source.file_name || '任务详情'" subtitle="状态、进度和操作与任务列表一致；转存确认结束后才算整个任务完成。">
+      <el-button @click="router.push(returnPath)">{{ returnLabel }}</el-button>
+      <el-button :loading="taskStore.detailLoading || taskStore.logLoading" @click="loadDetail">刷新</el-button>
     </PageHeaderCard>
+    <div class="detail-sync" role="status">{{ connectionLabel }}</div>
+    <el-alert v-if="taskStore.detailError" :title="taskStore.detailError" description="无法确认当前任务的最新信息，操作已禁用，请刷新重试。" type="error" :closable="false" />
+    <div v-else-if="!task" class="empty-detail" role="status">正在加载当前任务…</div>
 
-    <el-row :gutter="24">
-      <!-- Left Column: Data Panels -->
-      <el-col :xs="24" :lg="16">
-        <div class="data-panels">
-          <!-- Main Context Card -->
-          <el-card class="detail-card" v-if="task">
-            <template #header>
-              <div class="card-title">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="16" x2="12" y2="12"></line><line x1="12" y1="8" x2="12.01" y2="8"></line></svg>
-                核心信息
-              </div>
-            </template>
-            <div class="info-grid">
-              <div class="info-item">
-                <span class="info-label">任务 ID</span>
-                <span class="info-value font-mono">{{ task.id }}</span>
-              </div>
-              <div class="info-item">
-                <span class="info-label">扫描会话</span>
-                <span class="info-value">{{ task.scan_session_id }}</span>
-              </div>
-              <div class="info-item">
-                <span class="info-label">创建时间</span>
-                <span class="info-value">{{ formatTime(task.created_at) }}</span>
-              </div>
-              <div class="info-item">
-                <span class="info-label">结束时间</span>
-                <span class="info-value">{{ formatTime(task.finished_at) || '-' }}</span>
-              </div>
+    <div v-if="task" class="detail-grid">
+      <div class="page-stack">
+        <el-card>
+          <template #header><div class="section-title">执行概览</div></template>
+          <div class="page-stack">
+            <TaskStatusBadges :task="task" />
+            <TaskProgress :task="task" />
+            <el-alert v-if="task.result.error_message" :title="task.result.error_message" :description="`阶段：${task.result.error_stage || '未知'} · 错误码：${task.result.error_code || '无'}`" type="error" :closable="false" />
+            <div v-if="task.status === 'saving' || task.upload.last_save_error" class="save-note">
+              <strong>转存确认</strong>
+              <span>保存重试 {{ task.upload.save_retry_count }} 次</span>
+              <p v-if="task.upload.last_save_error">{{ task.upload.last_save_error }}</p>
+              <p v-else>文件已上传，正在等待 Emos 合并或保存确认。</p>
             </div>
-            
-            <el-divider />
-            
-            <div class="info-section-title">来源快照 (Source)</div>
-            <div class="info-grid three-cols">
-              <div class="info-item full-width">
-                <span class="info-label">文件名</span>
-                <span class="info-value filename-text">{{ task.source.file_name }}</span>
-              </div>
-              <div class="info-item">
-                <span class="info-label">文件大小</span>
-                <span class="info-value">{{ formatBytes(task.source.file_size) }}</span>
-              </div>
-              <div class="info-item">
-                <span class="info-label">来源类型</span>
-                <span class="info-value">{{ task.source.type }}</span>
-              </div>
-              <div class="info-item full-width">
-                <span class="info-label">原始路径</span>
-                <span class="info-value text-muted break-all">{{ task.source.path }}</span>
-              </div>
-            </div>
+          </div>
+        </el-card>
 
-            <el-divider />
+        <el-card>
+          <template #header><div class="section-title">来源与目标</div></template>
+          <dl class="info-grid">
+            <div><dt>来源类型</dt><dd>{{ sourceLabel }}</dd></div>
+            <div><dt>扫描时大小</dt><dd>{{ formatBytes(task.source.file_size) }}</dd></div>
+            <div class="full-width"><dt>来源路径</dt><dd class="path-value">{{ task.source.path }}</dd></div>
+            <div><dt>目标标题</dt><dd>{{ task.target.title || '未命名' }}</dd></div>
+            <div><dt>目标条目</dt><dd>{{ task.target.item_type }}-{{ task.target.item_id }}</dd></div>
+            <div><dt>TMDB ID</dt><dd>{{ task.target.tmdb_id || '未指定' }}</dd></div>
+            <div><dt>季 / 集</dt><dd>S{{ task.parsed.season ?? '-' }}E{{ task.parsed.episode ?? '-' }}<span v-if="task.parsed.is_special"> · 特别篇</span></dd></div>
+            <div class="full-width" v-if="task.source.bt_hash"><dt>BT 文件关联</dt><dd><code>{{ task.source.bt_hash }}</code> · 文件 {{ task.source.bt_file_index ?? '未知' }} <router-link class="page-link" :to="`/bt?hash=${encodeURIComponent(task.source.bt_hash)}`">查看 BT 来源</router-link></dd></div>
+          </dl>
+        </el-card>
 
-            <div class="info-section-title">目标解析 (Target)</div>
-            <div class="info-grid three-cols">
-              <div class="info-item">
-                <span class="info-label">TMDB ID</span>
-                <span class="info-value font-mono">{{ task.target.tmdb_id }}</span>
-              </div>
-              <div class="info-item">
-                <span class="info-label">类型</span>
-                <span class="info-value">{{ task.target.item_type }}</span>
-              </div>
-              <div class="info-item">
-                <span class="info-label">识别标题</span>
-                <span class="info-value">{{ task.target.title || '-' }}</span>
-              </div>
-              <div class="info-item">
-                <span class="info-label">季 (Season)</span>
-                <span class="info-value">{{ task.parsed.season ?? '-' }}</span>
-              </div>
-              <div class="info-item">
-                <span class="info-label">集 (Episode)</span>
-                <span class="info-value">{{ task.parsed.episode ?? '-' }}</span>
-              </div>
-              <div class="info-item">
-                <span class="info-label">特别篇</span>
-                <span class="info-value">{{ task.parsed.is_special ? '是' : '否' }}</span>
-              </div>
+        <el-card>
+          <template #header><div class="section-title">任务信息</div></template>
+          <dl class="info-grid">
+            <div class="full-width"><dt>任务 ID</dt><dd><code>{{ task.id }}</code></dd></div>
+            <div class="full-width"><dt>来源批次</dt><dd v-if="task.scan_session_id"><router-link class="page-link" :to="taskQueueLocation({ scan: task.scan_session_id })">{{ task.scan_session_id }} · 查看同批任务</router-link></dd><dd v-else>手动创建</dd></div>
+            <div><dt>创建时间</dt><dd>{{ formatTime(task.created_at) }}</dd></div>
+            <div><dt>更新时间</dt><dd>{{ formatTime(task.updated_at) }}</dd></div>
+            <div><dt>结束时间</dt><dd>{{ formatTime(task.finished_at) }}</dd></div>
+            <div><dt>重试次数</dt><dd>{{ task.retry_count }}</dd></div>
+          </dl>
+          <details class="checkpoints">
+            <summary>查看传输检查点与本地文件</summary>
+            <div class="page-stack">
+              <TaskProgress :task="task" stage="download" />
+              <TaskProgress :task="task" stage="upload" />
+              <dl class="info-grid">
+                <div class="full-width"><dt>本地文件</dt><dd class="path-value">{{ task.download.local_path || '尚未落盘' }}</dd></div>
+                <div><dt>上传存储</dt><dd>{{ task.upload.storage || '默认' }}</dd></div>
+                <div><dt>上传文件 ID</dt><dd><code>{{ task.upload.file_id || '-' }}</code></dd></div>
+              </dl>
             </div>
-          </el-card>
+          </details>
+        </el-card>
+      </div>
 
-          <!-- Execution Card: Download & Upload -->
-          <el-card class="detail-card" v-if="task">
-            <template #header>
-              <div class="card-title">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
-                执行状态
-              </div>
-            </template>
-            
-            <div class="exec-blocks">
-              <div class="exec-block">
-                <div class="exec-header">
-                  <div class="exec-title">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
-                    下载阶段
-                  </div>
-                  <StatusTag :status="task.download.status || 'pending'" size="small" />
-                </div>
-                <div class="exec-progress">
-                  <div class="progress-labels">
-                    <span>{{ formatBytes(task.download.completed_bytes) }} / {{ formatBytes(task.download.total_bytes) }}</span>
-                    <span>{{ formatSpeed(task.download.speed) }} · {{ formatRemaining(task.download.completed_bytes, task.download.total_bytes, task.download.speed) }}</span>
-                  </div>
-                  <el-progress :percentage="Math.round(task.download.progress || 0)" :stroke-width="6" :show-text="false" />
-                </div>
-                <div class="info-grid two-cols mt-3">
-                  <div class="info-item full-width">
-                    <span class="info-label">本地落盘路径</span>
-                    <span class="info-value text-muted break-all">{{ task.download.local_path || '-' }}</span>
-                  </div>
-                </div>
-              </div>
-
-              <div class="exec-block">
-                <div class="exec-header">
-                  <div class="exec-title">
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
-                    上传阶段 (Emos)
-                  </div>
-                  <StatusTag :status="task.upload.status || 'pending'" size="small" />
-                </div>
-                <div class="exec-progress">
-                  <div class="progress-labels">
-                    <span>{{ formatBytes(task.upload.uploaded_bytes) }} / {{ formatBytes(task.upload.total_bytes) }}</span>
-                    <span>{{ formatSpeed(task.upload.speed) }} · {{ formatRemaining(task.upload.uploaded_bytes, task.upload.total_bytes, task.upload.speed) }}</span>
-                  </div>
-                  <el-progress :percentage="Math.round(task.upload.progress || 0)" :stroke-width="6" :show-text="false" status="success" />
-                </div>
-                <div class="info-grid two-cols mt-3">
-                  <div class="info-item">
-                    <span class="info-label">存储节点</span>
-                    <span class="info-value">{{ task.upload.storage || '-' }}</span>
-                  </div>
-                  <div class="info-item">
-                    <span class="info-label">File ID</span>
-                    <span class="info-value font-mono">{{ task.upload.file_id || '-' }}</span>
-                  </div>
-                  <div class="info-item full-width">
-                    <span class="info-label">保存重试次数</span>
-                    <span class="info-value">{{ task.upload.save_retry_count }}</span>
-                  </div>
-                  <div class="info-item full-width" v-if="task.upload.last_save_error">
-                    <span class="info-label text-danger">最近保存错误</span>
-                    <span class="info-value text-danger">{{ task.upload.last_save_error }}</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-            
-            <div class="error-banner" v-if="task.result.error_message">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
-              <div class="error-banner-content">
-                <strong>全局执行异常 ({{ task.result.error_stage || '未知阶段' }})</strong>
-                <p>错误码: {{ task.result.error_code || '无' }}</p>
-                <p class="msg">{{ task.result.error_message }}</p>
-              </div>
-            </div>
-
-          </el-card>
-        </div>
-      </el-col>
-
-      <!-- Right Column: Sticky Sidebar -->
-      <el-col :xs="24" :lg="8">
-        <div class="sticky-sidebar">
-          
-          <el-card class="sidebar-card action-card" v-if="task">
-            <div class="main-status">
-              <span class="status-label">当前主状态</span>
-              <StatusTag :status="task.status" size="large" />
-            </div>
-            <div class="action-buttons">
-              <el-button
-                type="danger"
-                plain
-                class="sidebar-btn"
-                :disabled="!task || !canCancel(task.status)"
-                @click="cancelTask"
-              >
-                取消任务
-              </el-button>
-              <el-button 
-                type="warning" 
-                plain 
-                class="sidebar-btn"
-                :disabled="!task || !canRetry(task.status)" 
-                @click="retryTask"
-              >
-                重新入队
-              </el-button>
-            </div>
-          </el-card>
-
-          <el-card class="sidebar-card logs-card">
-            <template #header>
-              <div class="card-title">
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"></line><line x1="8" y1="12" x2="21" y2="12"></line><line x1="8" y1="18" x2="21" y2="18"></line><line x1="3" y1="6" x2="3.01" y2="6"></line><line x1="3" y1="12" x2="3.01" y2="12"></line><line x1="3" y1="18" x2="3.01" y2="18"></line></svg>
-                运行日志
-              </div>
-            </template>
-            <div class="logs-container">
-              <el-timeline v-if="logEntries.length">
-                <el-timeline-item
-                  v-for="entry in logEntries"
-                  :key="entry.id"
-                  :timestamp="formatTime(entry.time)"
-                  :type="entry.level === 'error' ? 'danger' : entry.level === 'warn' ? 'warning' : 'primary'"
-                  :color="entry.level === 'info' ? 'var(--brand)' : ''"
-                  size="small"
-                >
-                  <div class="log-message">{{ entry.message }}</div>
-                </el-timeline-item>
-              </el-timeline>
-              <el-empty v-else description="暂无日志记录" :image-size="60" />
-            </div>
-          </el-card>
-          
-        </div>
-      </el-col>
-    </el-row>
+      <aside class="page-stack detail-aside">
+        <el-card>
+          <template #header><div class="section-title">任务操作</div></template>
+          <TaskActions :task="task" :busy="!canOperate" :compact="false" :show-detail="false" class="detail-actions" @action="handleAction" />
+          <p class="operation-note">暂停调度不会中断当前执行。删除任务时，BT 和标记保留的本地文件仍会保留。</p>
+        </el-card>
+        <el-card>
+          <template #header><div class="section-title">运行日志</div></template>
+          <el-alert v-if="taskStore.logError" :title="taskStore.logError" type="warning" :closable="false" />
+          <ol v-if="logEntries.length" class="task-log">
+            <li v-for="entry in logEntries" :key="entry.id" :class="`log-${entry.level}`">
+              <time>{{ formatTime(entry.time) }}</time><p>{{ entry.message }}</p>
+            </li>
+          </ol>
+          <el-empty v-else :description="taskStore.logLoading ? '正在加载日志…' : '暂无日志'" :image-size="60" />
+        </el-card>
+      </aside>
+    </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted } from 'vue'
-import { ElMessage } from 'element-plus'
-import { useRoute } from 'vue-router'
-
+import { computed, onUnmounted, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { useRoute, useRouter } from 'vue-router'
 import PageHeaderCard from '@/components/PageHeaderCard.vue'
-import StatusTag from '@/components/StatusTag.vue'
+import TaskProgress from '@/components/TaskProgress.vue'
+import TaskStatusBadges from '@/components/TaskStatusBadges.vue'
+import TaskActions from '@/components/TaskActions.vue'
 import { useTaskStore } from '@/stores/tasks'
-import type { TaskLogEntry, TaskStatus } from '@/types/api'
-import { formatBytes, formatRemaining, formatSpeed, formatTime } from '@/utils/format'
+import type { TaskLogEntry } from '@/types/api'
+import type { TaskAction } from '@/utils/task-presentation'
+import { isTerminal } from '@/utils/task'
+import { createSerialRefresh, useTaskEvents } from '@/utils/task-events'
+import { safeReturnTo, taskQueueLocation } from '@/utils/navigation'
+import { formatBytes, formatTime } from '@/utils/format'
 
 const route = useRoute()
+const router = useRouter()
 const taskStore = useTaskStore()
-
-const task = computed(() => taskStore.activeTask)
+let disposed = false
+let loadCurrent: () => Promise<void> = async () => {}
+const taskId = computed(() => String(route.params.id ?? ''))
+const task = computed(() => taskStore.activeTask?.id === taskId.value ? taskStore.activeTask : null)
+const returnPath = computed(() => safeReturnTo(route.query.from))
+const returnLabel = computed(() => {
+  if (returnPath.value.startsWith('/bt')) return '返回 BT 下载'
+  if (returnPath.value.startsWith('/cache')) return '返回缓存管理'
+  if (returnPath.value.startsWith('/scans')) return '返回匹配确认'
+  if (returnPath.value.startsWith('/browse')) return '返回选择来源'
+  return '返回任务列表'
+})
+const sourceLabel = computed(() => task.value?.source.type === 'bt' ? 'BT / qBittorrent' : task.value?.source.type === 'local' ? '本地文件' : 'OpenList')
+const canOperate = computed(() => Boolean(task.value) && !taskStore.detailLoading && !taskStore.detailError && !taskStore.busyTaskIds.includes(taskId.value))
+const { connectionLabel } = useTaskEvents(loadDetail, {
+  taskId: () => taskId.value,
+  shouldPoll: () => !task.value || !isTerminal(task.value.status) || Boolean(taskStore.detailError || taskStore.logError),
+})
 const logEntries = computed<TaskLogEntry[]>(() => {
-  const items = [...(taskStore.activeTaskLog?.items ?? [])]
-  const currentTask = task.value
-  if (!currentTask) return items
-
-  const resultError = currentTask.result?.error_message?.trim()
-  if (resultError && !items.some((item) => item.level === 'error' && item.message.includes(resultError))) {
-    const stage = currentTask.result.error_stage || 'unknown'
-    const code = currentTask.result.error_code || 'unknown'
-    items.push({
-      id: `snapshot-error-${currentTask.id}`,
-      level: 'error',
-      message: `任务错误快照：stage=${stage}, code=${code}, message=${resultError}`,
-      time: currentTask.result.last_error_at || currentTask.updated_at,
-    })
-  }
-
-  const saveError = currentTask.upload?.last_save_error?.trim()
-  if (saveError && !items.some((item) => item.message.includes(saveError))) {
-    items.push({
-      id: `snapshot-save-error-${currentTask.id}`,
-      level: 'warn',
-      message: `最近保存错误：${saveError}`,
-      time: currentTask.updated_at,
-    })
-  }
-
-  return items.sort((a, b) => new Date(a.time).getTime() - new Date(b.time).getTime())
+  const items = taskStore.activeTaskLog?.task_id === taskId.value ? [...taskStore.activeTaskLog.items] : []
+  const current = task.value
+  if (!current) return items
+  const error = current.result.error_message?.trim()
+  if (error && !items.some(item => item.message.includes(error))) items.push({ id: `error-${current.id}`, level: 'error', message: error, time: current.result.last_error_at || current.updated_at })
+  const saveError = current.upload.last_save_error?.trim()
+  if (saveError && !items.some(item => item.message.includes(saveError))) items.push({ id: `save-${current.id}`, level: 'warn', message: saveError, time: current.updated_at })
+  return items.sort((a, b) => Date.parse(a.time) - Date.parse(b.time))
 })
-
-let timer: number | undefined
-
-function canRetry(status: TaskStatus) {
-  return ['canceled', 'download_failed', 'upload_failed'].includes(status)
-}
-
-function canCancel(status: TaskStatus) {
-  return ['queued', 'downloading', 'upload_pending', 'uploading', 'saving'].includes(status)
-}
-
-async function loadDetail() {
-  const taskId = route.params.id as string
+function loadDetail() { return loadCurrent() }
+async function handleAction(action: TaskAction) {
+  if (disposed || !canOperate.value || !task.value || action === 'detail') return
+  const id = taskId.value
+  if (action === 'delete' || (action === 'retry' && task.value.status === 'completed')) {
+    try {
+      await ElMessageBox.confirm(action === 'delete' ? '删除任务及允许清理的本地文件？BT/保留文件不会被删除。' : '将重新上传此文件，可能产生新的远端媒体记录。是否继续？', action === 'delete' ? '删除任务' : '重新上传', { confirmButtonText: '继续', cancelButtonText: '取消', type: 'warning' })
+    } catch { return }
+    if (disposed || taskId.value !== id) return
+  }
   try {
-    await Promise.all([taskStore.fetchTask(taskId), taskStore.fetchTaskLog(taskId)])
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '加载任务详情失败')
-  }
+    if (action === 'delete') await taskStore.deleteTask(id)
+    else await taskStore.taskAction(id, action)
+    if (disposed || taskId.value !== id) return
+    if (action === 'delete') {
+      ElMessage.success('任务已删除')
+      await router.push(returnPath.value)
+      return
+    }
+    await loadDetail()
+    if (disposed || taskId.value !== id) return
+    const labels = { pause: '后续调度已暂停，当前执行不中断', resume: '已恢复调度', cancel: '任务已取消', retry: '任务已重新入队' }
+    ElMessage.success(labels[action])
+  } catch (error) { if (!disposed && taskId.value === id) ElMessage.error(error instanceof Error ? error.message : '任务操作失败') }
 }
-
-async function cancelTask() {
-  if (!task.value) return
-  try {
-    await taskStore.cancelTask(task.value.id)
-    await taskStore.fetchTaskLog(task.value.id)
-    ElMessage.success('任务已取消')
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '取消任务失败')
-  }
-}
-
-async function retryTask() {
-  if (!task.value) return
-  try {
-    await taskStore.retryTask(task.value.id)
-    await taskStore.fetchTaskLog(task.value.id)
-    ElMessage.success('任务已重新入队')
-  } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : '重新入队失败')
-  }
-}
-
-onMounted(() => {
-  loadDetail()
-  timer = window.setInterval(() => {
-    void loadDetail()
-  }, 4000)
-})
-
-onUnmounted(() => {
-  if (timer) {
-    window.clearInterval(timer)
-  }
-})
+watch(taskId, id => {
+  taskStore.selectTask(id)
+  loadCurrent = createSerialRefresh(async () => {
+    if (disposed || taskId.value !== id) return
+    await Promise.all([taskStore.fetchTask(id), taskStore.fetchTaskLog(id)])
+  })
+  void loadDetail()
+}, { immediate: true })
+onUnmounted(() => { disposed = true; taskStore.selectTask('') })
 </script>
 
 <style scoped>
-.task-detail-view {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.data-panels {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.detail-card {
-  border-radius: 12px;
-}
-
-.card-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-weight: 600;
-  font-size: 16px;
-}
-
-.info-section-title {
-  font-weight: 600;
-  color: var(--text-main);
-  margin-bottom: 16px;
-  font-size: 14px;
-}
-
-.info-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 16px;
-}
-
-.info-grid.three-cols {
-  grid-template-columns: repeat(3, 1fr);
-}
-
-.info-grid.two-cols {
-  grid-template-columns: repeat(2, 1fr);
-}
-
-.info-item {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.info-item.full-width {
-  grid-column: 1 / -1;
-}
-
-.info-label {
-  font-size: 12px;
-  color: var(--text-subtle);
-}
-
-.info-value {
-  font-size: 14px;
-  color: var(--text-main);
-  font-weight: 500;
-}
-
-.filename-text {
-  font-weight: 600;
-  color: var(--brand);
-}
-
-.font-mono {
-  font-family: monospace;
-}
-
-.break-all {
-  word-break: break-all;
-}
-
-.text-muted {
-  color: var(--text-muted);
-}
-
-.text-danger {
-  color: #ef4444;
-}
-
-.exec-blocks {
-  display: flex;
-  flex-direction: column;
-  gap: 24px;
-}
-
-.exec-block {
-  background: var(--bg-hover);
-  border-radius: 8px;
-  padding: 16px;
-  border: 1px solid var(--line-soft);
-}
-
-.exec-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 12px;
-}
-
-.exec-title {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-weight: 600;
-  color: var(--text-main);
-}
-
-.exec-progress {
-  margin-bottom: 12px;
-}
-
-.progress-labels {
-  display: flex;
-  justify-content: space-between;
-  font-size: 12px;
-  color: var(--text-subtle);
-  margin-bottom: 4px;
-}
-
-.mt-3 {
-  margin-top: 12px;
-}
-
-.error-banner {
-  margin-top: 24px;
-  background: rgba(239, 68, 68, 0.1);
-  border: 1px solid rgba(239, 68, 68, 0.2);
-  border-radius: 8px;
-  padding: 16px;
-  display: flex;
-  gap: 12px;
-  color: #ef4444;
-}
-
-.error-banner-content strong {
-  display: block;
-  margin-bottom: 4px;
-}
-
-.error-banner-content p {
-  margin: 0 0 4px 0;
-  font-size: 13px;
-}
-
-.error-banner-content .msg {
-  font-family: monospace;
-  opacity: 0.9;
-}
-
-/* Sidebar */
-.sticky-sidebar {
-  position: sticky;
-  top: 24px;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.sidebar-card {
-  border-radius: 14px;
-}
-
-.main-status {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  padding: 20px 0 24px;
-  background: var(--bg-hover);
-  border-radius: 10px;
-  border: 1px dashed var(--line-soft);
-  margin-bottom: 16px;
-}
-
-.status-label {
-  font-size: 13px;
-  color: var(--text-subtle);
-  font-weight: 500;
-}
-
-.action-buttons {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.sidebar-btn {
-  width: 100%;
-  margin-left: 0 !important;
-  border-radius: 8px;
-  height: 40px;
-  font-weight: 600;
-}
-
-.logs-card :deep(.el-card__body) {
-  padding: 16px 12px;
-}
-
-.logs-container {
-  max-height: 500px;
-  overflow-y: auto;
-  padding-right: 8px;
-}
-
-.log-message {
-  font-size: 12px;
-  color: var(--text-main);
-  line-height: 1.4;
-  word-break: break-word;
-}
-
-/* Custom Scrollbar for logs */
-.logs-container::-webkit-scrollbar {
-  width: 6px;
-}
-.logs-container::-webkit-scrollbar-track {
-  background: transparent;
-}
-.logs-container::-webkit-scrollbar-thumb {
-  background: var(--line-heavy);
-  border-radius: 3px;
-}
-
-@media (max-width: 1200px) {
-  .info-grid.three-cols {
-    grid-template-columns: repeat(2, 1fr);
-  }
-  .sticky-sidebar {
-    position: static;
-  }
-}
-
-@media (max-width: 768px) {
-  .info-grid {
-    grid-template-columns: 1fr !important;
-  }
-  .btn-label { display: none; }
-  .header-actions .el-button { padding: 8px 12px; min-width: unset; }
-  .exec-block { padding: 12px; }
-  .logs-container { max-height: 300px; }
-  .task-detail-view { gap: 10px; }
-  .error-banner { flex-direction: column; }
-}
+.detail-sync { color: var(--text-subtle); font-size: 12px; }
+.detail-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 340px); gap: 16px; align-items: start; }
+.detail-aside { min-width: 0; }
+.info-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 24px; margin: 0; }
+.info-grid dt { margin-bottom: 5px; font-size: 12px; color: var(--text-subtle); }
+.info-grid dd { margin: 0; font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+.full-width { grid-column: 1 / -1; }
+.path-value, code { font-size: 12px; overflow-wrap: anywhere; }
+.save-note { border-left: 3px solid var(--color-warning); padding-left: 12px; font-size: 13px; color: var(--text-subtle); }
+.save-note strong { margin-right: 12px; color: var(--text-main); }
+.save-note p { margin: 6px 0 0; overflow-wrap: anywhere; }
+.checkpoints { margin-top: 20px; border-top: 1px solid var(--line-soft); }
+.checkpoints summary { padding: 14px 0; cursor: pointer; color: var(--brand); font-size: 13px; }
+.detail-actions { display: grid; }
+.operation-note { margin: 14px 0 0; color: var(--text-subtle); font-size: 12px; line-height: 1.6; }
+.task-log { list-style: none; margin: 0; padding: 0; max-height: 520px; overflow-y: auto; }
+.task-log li { border-left: 2px solid var(--line-soft); padding: 0 0 16px 12px; }
+.task-log time { font-size: 11px; color: var(--text-subtle); }
+.task-log p { margin: 4px 0 0; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.task-log .log-error { border-color: var(--color-danger); }
+.task-log .log-warn { border-color: var(--color-warning); }
+@media (max-width: 960px) { .detail-grid { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 480px) { .info-grid { grid-template-columns: minmax(0, 1fr); } }
 </style>

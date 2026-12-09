@@ -11,7 +11,7 @@ func TestResolveLocalRootSlash(t *testing.T) {
 	defer os.Unsetenv("EMOSUP_LOCAL_ROOT")
 	s := &LocalService{}
 
-	for _, p := range []string{"/", "/tmp", "/etc", "/vol1"} {
+	for _, p := range []string{"/", "/tmp", "/etc"} {
 		_, full, _, err := s.resolve(p)
 		if err != nil {
 			t.Fatalf("resolve(%q) with root /: unexpected error %v", p, err)
@@ -35,6 +35,9 @@ func TestResolveTraversalBlocked(t *testing.T) {
 		}
 	}
 
+	if err := os.Mkdir(filepath.Join(root, "sub"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	if _, _, _, err := s.resolve("sub"); err != nil {
 		t.Fatalf("resolve(sub) under root: unexpected error %v", err)
 	}
