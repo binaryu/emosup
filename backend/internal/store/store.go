@@ -67,7 +67,7 @@ func (tx *writeTx) Rollback() error {
 	return err
 }
 
-func (s *FileStore) Init() error {
+func (s *FileStore) Init() (err error) {
 	dirs := []string{
 		s.root,
 		filepath.Join(s.root, "downloads"),
@@ -97,12 +97,20 @@ func (s *FileStore) Init() error {
 		return fmt.Errorf("ping sqlite: %w", err)
 	}
 	s.db = db
+	defer func() {
+		if err != nil {
+			_ = db.Close()
+			s.db = nil
+		}
+	}()
 
-	if err := s.migrate(); err != nil {
+	if err := migrate(db); err != nil {
 		return fmt.Errorf("migrate sqlite: %w", err)
 	}
-	// Clean up stale or failed scans that have no items so they don't pollute the UI
-	_, _ = s.db.Exec(`DELETE FROM scans WHERE total_count = 0 OR status = 'failed' OR id NOT IN (SELECT DISTINCT scan_session_id FROM scan_items)`)
+	// Counts and status are metadata; only remove scans that truly have no items.
+	if _, err := db.Exec(`DELETE FROM scans WHERE NOT EXISTS (SELECT 1 FROM scan_items WHERE scan_session_id = scans.id)`); err != nil {
+		return fmt.Errorf("clean empty scans: %w", err)
+	}
 	if err := s.ensureConfig(); err != nil {
 		return err
 	}
@@ -124,192 +132,6 @@ func (s *FileStore) Close() error {
 		return nil
 	}
 	return s.db.Close()
-}
-
-func (s *FileStore) migrate() error {
-	schema := `
-CREATE TABLE IF NOT EXISTS config (
-  id INTEGER PRIMARY KEY CHECK (id = 1),
-  data TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS scans (
-  id TEXT PRIMARY KEY,
-  source TEXT NOT NULL DEFAULT '',
-  path TEXT NOT NULL DEFAULT '',
-  tmdb_id INTEGER NOT NULL DEFAULT 0,
-  video_type TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT '',
-  total_count INTEGER NOT NULL DEFAULT 0,
-  matched_count INTEGER NOT NULL DEFAULT 0,
-  unmatched_count INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS scan_items (
-  id TEXT PRIMARY KEY,
-  scan_session_id TEXT NOT NULL,
-  openlist_path TEXT NOT NULL DEFAULT '',
-  file_name TEXT NOT NULL DEFAULT '',
-  file_size INTEGER NOT NULL DEFAULT 0,
-  raw_url TEXT NOT NULL DEFAULT '',
-  is_video INTEGER NOT NULL DEFAULT 1,
-  has_media INTEGER, -- NULL / 0 / 1
-  parsed_json TEXT NOT NULL DEFAULT '{}',
-  match_status TEXT NOT NULL DEFAULT '',
-  match_reason TEXT NOT NULL DEFAULT '',
-  match_candidates_json TEXT NOT NULL DEFAULT '[]',
-  selected_item_type TEXT NOT NULL DEFAULT '',
-  selected_item_id INTEGER NOT NULL DEFAULT 0,
-  selected_title TEXT NOT NULL DEFAULT '',
-  confirmed INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  FOREIGN KEY (scan_session_id) REFERENCES scans(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_scan_items_scan ON scan_items(scan_session_id);
-
-CREATE TABLE IF NOT EXISTS tasks (
-  id TEXT PRIMARY KEY,
-  scan_session_id TEXT NOT NULL DEFAULT '',
-  scan_item_id TEXT NOT NULL DEFAULT '',
-  status TEXT NOT NULL DEFAULT '',
-  paused INTEGER NOT NULL DEFAULT 0,
-  retry_count INTEGER NOT NULL DEFAULT 0,
-  keep_local_file INTEGER NOT NULL DEFAULT 0,
-  source_type TEXT NOT NULL DEFAULT '',
-  source_path TEXT NOT NULL DEFAULT '',
-  source_raw_url TEXT NOT NULL DEFAULT '',
-  source_file_name TEXT NOT NULL DEFAULT '',
-  source_file_size INTEGER NOT NULL DEFAULT 0,
-  parsed_season INTEGER,
-  parsed_episode INTEGER,
-  parsed_is_special INTEGER NOT NULL DEFAULT 0,
-  target_tmdb_id INTEGER NOT NULL DEFAULT 0,
-  target_item_type TEXT NOT NULL DEFAULT '',
-  target_item_id INTEGER NOT NULL DEFAULT 0,
-  target_title TEXT NOT NULL DEFAULT '',
-  dl_save_dir TEXT NOT NULL DEFAULT '',
-  dl_local_path TEXT NOT NULL DEFAULT '',
-  dl_status TEXT NOT NULL DEFAULT '',
-  dl_total_bytes INTEGER NOT NULL DEFAULT 0,
-  dl_completed_bytes INTEGER NOT NULL DEFAULT 0,
-  dl_progress REAL NOT NULL DEFAULT 0,
-  dl_speed INTEGER NOT NULL DEFAULT 0,
-  ul_storage TEXT NOT NULL DEFAULT '',
-  ul_file_id TEXT NOT NULL DEFAULT '',
-  ul_upload_url TEXT NOT NULL DEFAULT '',
-  ul_upload_type TEXT NOT NULL DEFAULT '',
-  ul_multipart_size_min INTEGER NOT NULL DEFAULT 0,
-  ul_multipart_size_max INTEGER NOT NULL DEFAULT 0,
-  ul_multipart_presigns TEXT NOT NULL DEFAULT '[]',
-  ul_multipart_parts TEXT NOT NULL DEFAULT '[]',
-  ul_media_id TEXT NOT NULL DEFAULT '',
-  ul_total_bytes INTEGER NOT NULL DEFAULT 0,
-  ul_uploaded_bytes INTEGER NOT NULL DEFAULT 0,
-  ul_progress REAL NOT NULL DEFAULT 0,
-  ul_speed INTEGER NOT NULL DEFAULT 0,
-  ul_status TEXT NOT NULL DEFAULT '',
-  ul_save_retry_count INTEGER NOT NULL DEFAULT 0,
-  ul_last_save_error TEXT NOT NULL DEFAULT '',
-  result_error_message TEXT NOT NULL DEFAULT '',
-  result_error_stage TEXT NOT NULL DEFAULT '',
-  result_error_code TEXT NOT NULL DEFAULT '',
-  result_last_error_at TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  finished_at TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
-CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at DESC);
-
-CREATE TABLE IF NOT EXISTS task_logs (
-  id TEXT PRIMARY KEY,
-  task_id TEXT NOT NULL,
-  level TEXT NOT NULL DEFAULT 'info',
-  message TEXT NOT NULL DEFAULT '',
-  time TEXT NOT NULL,
-  FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_task_logs_task ON task_logs(task_id, time);
-`
-	if _, err := s.db.Exec(schema); err != nil {
-		return err
-	}
-	if err := s.migrateTaskColumns(); err != nil {
-		return err
-	}
-	if err := s.dropLegacyColumns(); err != nil {
-		return err
-	}
-	return nil
-}
-
-// dropLegacyColumns removes columns from old schemas that are no longer used.
-func (s *FileStore) dropLegacyColumns() error {
-	for _, column := range []string{"dl_aria2_gid"} {
-		exists, err := s.columnExists("tasks", column)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			continue
-		}
-		if _, err := s.db.Exec("ALTER TABLE tasks DROP COLUMN " + column); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *FileStore) migrateTaskColumns() error {
-	columns := []struct {
-		name string
-		ddl  string
-	}{
-		{name: "ul_upload_type", ddl: "ALTER TABLE tasks ADD COLUMN ul_upload_type TEXT NOT NULL DEFAULT ''"},
-		{name: "ul_multipart_size_min", ddl: "ALTER TABLE tasks ADD COLUMN ul_multipart_size_min INTEGER NOT NULL DEFAULT 0"},
-		{name: "ul_multipart_size_max", ddl: "ALTER TABLE tasks ADD COLUMN ul_multipart_size_max INTEGER NOT NULL DEFAULT 0"},
-		{name: "ul_multipart_presigns", ddl: "ALTER TABLE tasks ADD COLUMN ul_multipart_presigns TEXT NOT NULL DEFAULT '[]'"},
-		{name: "ul_multipart_parts", ddl: "ALTER TABLE tasks ADD COLUMN ul_multipart_parts TEXT NOT NULL DEFAULT '[]'"},
-		{name: "keep_local_file", ddl: "ALTER TABLE tasks ADD COLUMN keep_local_file INTEGER NOT NULL DEFAULT 0"},
-	}
-	for _, column := range columns {
-		exists, err := s.columnExists("tasks", column.name)
-		if err != nil {
-			return err
-		}
-		if exists {
-			continue
-		}
-		if _, err := s.db.Exec(column.ddl); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *FileStore) columnExists(table, column string) (bool, error) {
-	rows, err := s.db.Query("PRAGMA table_info(" + table + ")")
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notNull, pk int
-		var defaultValue sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notNull, &defaultValue, &pk); err != nil {
-			return false, err
-		}
-		if name == column {
-			return true, nil
-		}
-	}
-	return false, rows.Err()
 }
 
 // ---------- config ----------

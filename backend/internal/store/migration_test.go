@@ -53,8 +53,8 @@ func TestLegacyAria2GIDColumnDropped(t *testing.T) {
 	}
 	defer store.Close()
 
-	exists, err := store.columnExists("tasks", "dl_aria2_gid")
-	if err != nil {
+	var exists bool
+	if err := store.db.QueryRow(columnExistsSQL, "tasks", "dl_aria2_gid").Scan(&exists); err != nil {
 		t.Fatal(err)
 	}
 	if exists {
